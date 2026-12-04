@@ -18,7 +18,7 @@ use tokio::sync::mpsc;
 use tokio::time::Instant;
 
 use crate::addr::tcp_and_quic;
-use crate::profile::{NetworkProfile, ProfileRelay};
+use crate::profile::{NetworkProfile, ProfileRelay, Transport};
 
 /// How often the relay runs a Kademlia bootstrap while it has a profile.
 /// Matches libp2p-kad's own periodic bootstrap default.
@@ -47,7 +47,8 @@ pub fn relay_discovery_key(protocol_namespace: &str) -> kad::RecordKey {
 }
 
 /// The addresses to dial a profile relay on: TCP at `port`, and QUIC at
-/// `quic_port` unless it is `None` (QUIC off here), on every address its DNS
+/// `quic_port` unless it is `None` (QUIC off here, or the relay's entry does
+/// not list `quic`), on every address its DNS
 /// name resolved to, or on its fallback IPs when the name resolved to
 /// nothing. The fallback IPs exist for when DNS fails; a name that resolves
 /// is dialled as it resolves.
@@ -125,15 +126,17 @@ pub(crate) struct Mesh {
     announce_key: Option<kad::RecordKey>,
     status: BootstrapStatus,
     /// Whether this relay runs QUIC. Without it, peer relays get no QUIC
-    /// addresses, so none reach Kademlia or the clients it answers.
+    /// addresses, so none reach Kademlia or the clients it answers. With
+    /// it, only peer relays whose entry lists `quic` get them.
     quic: bool,
     resolved_tx: mpsc::UnboundedSender<Resolved>,
 }
 
 impl Mesh {
     /// The mesh `profile` describes for the relay `local`, with every other
-    /// relay due a dial now. Peer relays get QUIC addresses only when
-    /// `quic`. Lookups report on `resolved_tx`.
+    /// relay due a dial now. A peer relay gets QUIC addresses only when
+    /// `quic` (this relay runs QUIC) and its entry lists `quic`. Lookups
+    /// report on `resolved_tx`.
     pub(crate) fn new(
         profile: &NetworkProfile,
         local: PeerId,
@@ -232,7 +235,7 @@ impl Mesh {
             relay.entry.port,
             relay.entry.fallback_ips.clone(),
         );
-        let quic_port = self.quic.then_some(port);
+        let quic_port = (self.quic && relay.entry.serves(Transport::Quic)).then_some(port);
         let tx = self.resolved_tx.clone();
         tokio::spawn(async move {
             let resolved: Vec<IpAddr> = match tokio::time::timeout(
@@ -383,8 +386,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn with_quic_off_peer_relays_get_no_quic_address() {
+    /// The addresses the mesh of a relay running QUIC when `quic` dials a
+    /// single peer relay whose entry lists `transports` (`None`: no field)
+    /// on. The peer's name does not resolve, so its fallback IP is used.
+    async fn peer_addrs(quic: bool, transports: Option<Vec<Transport>>) -> Vec<String> {
         let local = libp2p::identity::Keypair::generate_ed25519()
             .public()
             .to_peer_id();
@@ -399,14 +404,37 @@ mod tests {
                 dns_name: "relay.invalid".into(),
                 port: 4001,
                 fallback_ips: vec!["198.51.99.1".parse().unwrap()],
+                listed_transports: transports,
             }],
         };
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut mesh = Mesh::new(&profile, local, false, false, tx);
+        let mut mesh = Mesh::new(&profile, local, false, quic, tx);
         mesh.start_due_lookups();
         let (peer, addrs) = rx.recv().await.unwrap();
         assert_eq!(peer, other);
-        let addrs: Vec<String> = addrs.iter().map(|a| a.to_string()).collect();
-        assert_eq!(addrs, ["/ip4/198.51.99.1/tcp/4001"]);
+        addrs.iter().map(|a| a.to_string()).collect()
+    }
+
+    const TCP: &str = "/ip4/198.51.99.1/tcp/4001";
+    const QUIC: &str = "/ip4/198.51.99.1/udp/4001/quic-v1";
+
+    #[tokio::test]
+    async fn with_quic_off_peer_relays_get_no_quic_address() {
+        let both = Some(vec![Transport::Tcp, Transport::Quic]);
+        assert_eq!(peer_addrs(false, both).await, [TCP]);
+        assert_eq!(peer_addrs(false, None).await, [TCP]);
+    }
+
+    #[tokio::test]
+    async fn a_peer_listing_only_tcp_gets_no_quic_address_even_with_quic_on() {
+        assert_eq!(peer_addrs(true, Some(vec![Transport::Tcp])).await, [TCP]);
+    }
+
+    #[tokio::test]
+    async fn a_peer_listing_quic_gets_a_quic_address_with_quic_on() {
+        let both = Some(vec![Transport::Tcp, Transport::Quic]);
+        assert_eq!(peer_addrs(true, both).await, [TCP, QUIC]);
+        // An entry without the field means both, as before it existed.
+        assert_eq!(peer_addrs(true, None).await, [TCP, QUIC]);
     }
 }

@@ -9,6 +9,16 @@ use common::{TempDir, ADMIN_TOKEN};
 
 /// Run `doctor` on loopback with ephemeral ports, plus `extra` flags.
 fn doctor(data_dir: &TempDir, extra: &[&str], admin_token: Option<&str>) -> Output {
+    doctor_with_seed(data_dir, extra, admin_token, None)
+}
+
+/// [`doctor`], with `RELAY_SEED` set to `seed` when given.
+fn doctor_with_seed(
+    data_dir: &TempDir,
+    extra: &[&str],
+    admin_token: Option<&str>,
+    seed: Option<&str>,
+) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_alexandria-relay"));
     cmd.arg("doctor")
         .args([
@@ -38,6 +48,9 @@ fn doctor(data_dir: &TempDir, extra: &[&str], admin_token: Option<&str>) -> Outp
         Some(token) => cmd.env("RELAY_ADMIN_TOKEN", token),
         None => cmd.env_remove("RELAY_ADMIN_TOKEN"),
     };
+    if let Some(seed) = seed {
+        cmd.env("RELAY_SEED", seed);
+    }
     cmd.output().expect("run alexandria-relay doctor")
 }
 
@@ -188,4 +201,112 @@ fn doctor_with_both_transports_and_proxy_protocol_on_lists_both() {
         summary.contains("pass only when they go through the proxy"),
         "{summary}"
     );
+}
+
+/// A seed for a known PeerId, so a profile can list the relay doctor starts.
+const SEED: &str = "1111111111111111111111111111111111111111111111111111111111111111";
+
+/// Write a network profile whose only relay is the one `SEED` gives, with
+/// `transports` in its entry (none when `None`), and return its path.
+fn own_entry_profile(dir: &TempDir, transports: Option<serde_json::Value>) -> String {
+    let peer_id = alexandria_relay::config::keypair_from_seed(SEED)
+        .public()
+        .to_peer_id();
+    let mut entry = serde_json::json!({
+        "peer_id": peer_id.to_string(),
+        "dns_name": "localhost",
+        "port": 4001,
+        "fallback_ips": ["198.51.99.1"]
+    });
+    if let Some(transports) = transports {
+        entry["transports"] = transports;
+    }
+    let profile = serde_json::json!({
+        "schema_version": 1,
+        "network_id": "doctor-test",
+        "protocol_namespace": "/alexandria/doctor-test",
+        "relays": [entry]
+    });
+    let path = dir.path().join("network.json");
+    std::fs::write(&path, profile.to_string()).expect("write profile");
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn doctor_warns_when_the_profile_lists_quic_but_quic_is_off() {
+    let dir = TempDir::new();
+    let profile = own_entry_profile(&dir, Some(serde_json::json!(["tcp", "quic"])));
+    let output = doctor_with_seed(
+        &dir,
+        &[
+            "--public-host",
+            "localhost",
+            "--quic",
+            "false",
+            "--network-profile",
+            &profile,
+        ],
+        None,
+        Some(SEED),
+    );
+    let summary = stdout(&output);
+    assert!(output.status.success(), "{summary}");
+    let warning = summary
+        .lines()
+        .find(|line| line.starts_with("WARN  "))
+        .unwrap_or_else(|| panic!("no warning: {summary}"));
+    assert!(warning.contains("lists quic"), "{summary}");
+    assert!(warning.contains("QUIC is off"), "{summary}");
+    // Beside the transport line.
+    let transport = summary
+        .lines()
+        .position(|line| line.starts_with("Transports:"))
+        .expect("transport line");
+    assert_eq!(
+        summary.lines().nth(transport + 1),
+        Some(warning),
+        "{summary}"
+    );
+}
+
+#[test]
+fn doctor_warns_when_quic_is_on_but_the_profile_does_not_list_it() {
+    let dir = TempDir::new();
+    let profile = own_entry_profile(&dir, Some(serde_json::json!(["tcp"])));
+    let output = doctor_with_seed(
+        &dir,
+        &["--public-host", "localhost", "--network-profile", &profile],
+        None,
+        Some(SEED),
+    );
+    let summary = stdout(&output);
+    assert!(output.status.success(), "{summary}");
+    assert!(
+        summary
+            .lines()
+            .any(|line| line.starts_with("WARN  ") && line.contains("does not list quic")),
+        "{summary}"
+    );
+}
+
+#[test]
+fn doctor_says_nothing_when_the_profile_agrees_with_the_quic_setting() {
+    let dir = TempDir::new();
+    let profile = own_entry_profile(&dir, Some(serde_json::json!(["tcp"])));
+    let output = doctor_with_seed(
+        &dir,
+        &[
+            "--public-host",
+            "localhost",
+            "--quic",
+            "false",
+            "--network-profile",
+            &profile,
+        ],
+        None,
+        Some(SEED),
+    );
+    let summary = stdout(&output);
+    assert!(output.status.success(), "{summary}");
+    assert!(!summary.contains("WARN"), "{summary}");
 }

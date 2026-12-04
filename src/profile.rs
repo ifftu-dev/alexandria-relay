@@ -1,5 +1,5 @@
 //! The part of the app's network profile the relay reads: `network_id`,
-//! `protocol_namespace` and the relay list.
+//! `protocol_namespace` and the relay list, with each relay's `transports`.
 //!
 //! The profile belongs to the app repository
 //! (`src-tauri/resources/networks/`, parsed by
@@ -10,8 +10,14 @@
 //! refused here too. Fields the relay does not read are ignored rather than
 //! rejected: the app remains the authority on the whole document, and a new
 //! app-side field must not stop relays from starting.
+//!
+//! One difference from the app: a relay entry without `transports` is read
+//! as `tcp` and `quic`. The app requires the field, but relays run against
+//! profiles an operator supplies, sometimes older than the binary, and both
+//! transports is what every reader assumed before the field existed.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
@@ -42,6 +48,50 @@ pub struct ProfileRelay {
     pub dns_name: String,
     pub port: u16,
     pub fallback_ips: Vec<IpAddr>,
+    /// The entry's `transports`, or `None` when the entry has no such field.
+    /// Read it through [`ProfileRelay::transports`].
+    pub listed_transports: Option<Vec<Transport>>,
+}
+
+/// A transport a profile relay serves, as the profile spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    Tcp,
+    Quic,
+}
+
+impl Transport {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Transport::Tcp => "tcp",
+            Transport::Quic => "quic",
+        }
+    }
+}
+
+impl fmt::Display for Transport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// What an entry without `transports` means: both, as before the field.
+const IMPLIED_TRANSPORTS: &[Transport] = &[Transport::Tcp, Transport::Quic];
+
+impl ProfileRelay {
+    /// The transports this relay serves: its entry's list, or `tcp` and
+    /// `quic` when the entry has none.
+    pub fn transports(&self) -> &[Transport] {
+        self.listed_transports
+            .as_deref()
+            .unwrap_or(IMPLIED_TRANSPORTS)
+    }
+
+    /// Whether this relay serves `transport`.
+    pub fn serves(&self, transport: Transport) -> bool {
+        self.transports().contains(&transport)
+    }
 }
 
 // Unknown fields are ignored (see the module docs); a duplicate of a field
@@ -60,6 +110,20 @@ struct RawRelay {
     dns_name: String,
     port: u16,
     fallback_ips: Vec<IpAddr>,
+    /// Absent in profiles from before the field; see the module docs. A
+    /// field that is present must be a list: `null` is refused, as the app
+    /// refuses it.
+    #[serde(default, deserialize_with = "present")]
+    transports: Option<Vec<Transport>>,
+}
+
+/// A field that, when present, holds a value (never `null`).
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
 }
 
 /// Why a profile was refused.
@@ -91,6 +155,39 @@ impl NetworkProfile {
         let raw: RawProfile =
             serde_json::from_slice(bytes).map_err(|e| ProfileError(format!("JSON: {e}")))?;
         raw.validate()
+    }
+
+    /// The entry for the relay `peer`, if the profile lists it.
+    pub fn relay(&self, peer: &PeerId) -> Option<&ProfileRelay> {
+        self.relays.iter().find(|r| r.peer_id == *peer)
+    }
+
+    /// A warning when the entry for the relay `local` disagrees with whether
+    /// it runs QUIC: the entry lists `quic` while QUIC is off (clients will
+    /// dial a QUIC address that never answers), or QUIC is on while the
+    /// entry does not list it (no client will dial it). `None` when they
+    /// agree or the profile does not list `local`.
+    pub fn transport_mismatch(&self, local: &PeerId, quic: bool) -> Option<String> {
+        let entry = self.relay(local)?;
+        let implied = if entry.listed_transports.is_none() {
+            " (the entry has no transports field, which means tcp and quic)"
+        } else {
+            ""
+        };
+        match (entry.serves(Transport::Quic), quic) {
+            (true, false) => Some(format!(
+                "the network profile lists quic for this relay ({}){implied}, but QUIC is off: \
+                 clients will dial a QUIC address that never answers. Turn QUIC on or remove \
+                 quic from the entry's transports",
+                entry.dns_name
+            )),
+            (false, true) => Some(format!(
+                "QUIC is on, but the network profile does not list quic for this relay ({}): \
+                 no client will dial it. Add quic to the entry's transports or turn QUIC off",
+                entry.dns_name
+            )),
+            _ => None,
+        }
     }
 }
 
@@ -150,11 +247,15 @@ impl RawProfile {
                     ));
                 }
             }
+            if let Some(transports) = &relay.transports {
+                validate_transports(&relay.dns_name, transports)?;
+            }
             relays.push(ProfileRelay {
                 peer_id,
                 dns_name: relay.dns_name,
                 port: relay.port,
                 fallback_ips: relay.fallback_ips,
+                listed_transports: relay.transports,
             });
         }
 
@@ -203,6 +304,29 @@ fn validate_dns_name(value: &str) -> Result<(), ProfileError> {
         })
     {
         return invalid(format!("invalid relay dns_name: {value}"));
+    }
+    Ok(())
+}
+
+/// The app's rules for a relay's `transports`: at least one, none repeated,
+/// and `tcp` among them (circuits and the PROXY protocol path are TCP only).
+/// Unknown values are refused by the [`Transport`] decoder.
+fn validate_transports(dns_name: &str, transports: &[Transport]) -> Result<(), ProfileError> {
+    if transports.is_empty() {
+        return invalid(format!("relay {dns_name} must list at least one transport"));
+    }
+    let mut seen = HashSet::new();
+    for transport in transports {
+        if !seen.insert(transport) {
+            return invalid(format!(
+                "relay {dns_name} lists transport {transport} more than once"
+            ));
+        }
+    }
+    if !transports.contains(&Transport::Tcp) {
+        return invalid(format!(
+            "relay {dns_name} must list tcp among its transports"
+        ));
     }
     Ok(())
 }
@@ -424,6 +548,78 @@ mod tests {
         let mut p = valid();
         p["relays"][1]["dns_name"] = json!("relay-a.example.org");
         refused(&p, "duplicate relay dns_name");
+    }
+
+    #[test]
+    fn an_entry_without_transports_means_tcp_and_quic() {
+        let profile = parse(&valid()).unwrap();
+        for relay in &profile.relays {
+            assert_eq!(relay.listed_transports, None);
+            assert_eq!(relay.transports(), [Transport::Tcp, Transport::Quic]);
+            assert!(relay.serves(Transport::Quic));
+        }
+    }
+
+    #[test]
+    fn listed_transports_are_read() {
+        let mut p = valid();
+        p["relays"][0]["transports"] = json!(["tcp"]);
+        p["relays"][1]["transports"] = json!(["quic", "tcp"]);
+        let profile = parse(&p).unwrap();
+        assert_eq!(profile.relays[0].transports(), [Transport::Tcp]);
+        assert!(!profile.relays[0].serves(Transport::Quic));
+        assert_eq!(
+            profile.relays[1].transports(),
+            [Transport::Quic, Transport::Tcp]
+        );
+        assert!(profile.relays[1].serves(Transport::Quic));
+    }
+
+    #[test]
+    fn transports_are_checked_like_the_app_checks_them() {
+        for (value, expected) in [
+            (json!([]), "at least one transport"),
+            (json!(["tcp", "tcp"]), "more than once"),
+            (json!(["tcp", "quic", "quic"]), "more than once"),
+            (json!(["quic"]), "must list tcp"),
+            (json!(["tcp", "udp"]), "unknown variant"),
+            (json!(["TCP"]), "unknown variant"),
+            (json!("tcp"), "JSON"),
+            (json!(null), "JSON"),
+        ] {
+            let mut p = valid();
+            p["relays"][1]["transports"] = value;
+            refused(&p, expected);
+        }
+    }
+
+    #[test]
+    fn a_mismatch_between_the_own_entry_and_the_quic_setting_is_reported() {
+        let peer_a: PeerId = PEER_A.parse().unwrap();
+        let mut p = valid();
+        p["relays"][0]["transports"] = json!(["tcp", "quic"]);
+        let lists_quic = parse(&p).unwrap();
+        let warning = lists_quic.transport_mismatch(&peer_a, false).unwrap();
+        assert!(warning.contains("lists quic"), "{warning}");
+        assert!(warning.contains("QUIC is off"), "{warning}");
+        assert!(warning.contains("relay-a.example.org"), "{warning}");
+        assert_eq!(lists_quic.transport_mismatch(&peer_a, true), None);
+
+        p["relays"][0]["transports"] = json!(["tcp"]);
+        let tcp_only = parse(&p).unwrap();
+        let warning = tcp_only.transport_mismatch(&peer_a, true).unwrap();
+        assert!(warning.contains("QUIC is on"), "{warning}");
+        assert!(warning.contains("does not list quic"), "{warning}");
+        assert_eq!(tcp_only.transport_mismatch(&peer_a, false), None);
+
+        // Without the field the entry means both, and the warning says so.
+        let implied = parse(&valid()).unwrap();
+        let warning = implied.transport_mismatch(&peer_a, false).unwrap();
+        assert!(warning.contains("no transports field"), "{warning}");
+        assert_eq!(implied.transport_mismatch(&peer_a, true), None);
+
+        // A relay the profile does not list has no entry to disagree with.
+        assert_eq!(tcp_only.transport_mismatch(&PeerId::random(), true), None);
     }
 
     #[test]

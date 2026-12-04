@@ -183,6 +183,12 @@ pub async fn start(config: RelayConfig) -> Result<RelayHandle, StartError> {
     };
     let peer_id = keypair.public().to_peer_id();
     log::info!("Relay PeerId: {peer_id}");
+    if let Some(warning) = profile
+        .as_ref()
+        .and_then(|p| p.transport_mismatch(&peer_id, config.quic))
+    {
+        log::warn!("TRANSPORT {warning}");
+    }
 
     // ── Persistent registry store ────────────────────────────────────
     // Username receipts + mirrored DHT records, opened and served on the
