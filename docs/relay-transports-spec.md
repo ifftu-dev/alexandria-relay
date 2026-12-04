@@ -1,7 +1,7 @@
 # Relay transports on Fly: real client addresses, honest QUIC
 
 Status: implemented
-Updated: 2026-11-21
+Updated: 2026-12-04
 Triage: done
 Repos: alexandria-relay
 
@@ -515,7 +515,9 @@ passes.
 - **Follow-ups, recorded and not built:**
   1. A per-relay transport hint in the network profile, so the app and
      monitoring stop dialing QUIC to relays that do not serve it. App, relay
-     and monitoring change together.
+     and monitoring change together. Specced in the app repository's
+     `docs/relay-transport-hint-spec.md`; the relay side (ticket 02 there)
+     is built and ships in that spec's coordinated deployment.
   2. Re-test Fly UDP when Fly ships edge QUIC support, which its docs list
      as planned.
 - The [hardening spec](relay-hardening-spec.md) lists PROXY parsing on the
@@ -570,3 +572,10 @@ passes.
   production relays once a client had connected to both, through Kademlia.
   Item 10 done: the staging app is destroyed and `STAGING_RELAY_PEER_ID`
   deleted.
+- 2026-12-04: Follow-up 1 specced in the app repository
+  (`docs/relay-transport-hint-spec.md`) and built in the relay: the profile
+  reader reads each relay's `transports` (absent means both), the mesh gives
+  a peer relay QUIC addresses only when both sides allow it, startup and
+  `doctor` warn on a mismatch with the relay's own entry, and `probe
+  --network-profile` dials the transports the entry lists. Follow-up 2 is
+  unchanged.

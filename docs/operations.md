@@ -1,7 +1,7 @@
 # Relay operations
 
 Status: live
-Updated: 2026-11-21
+Updated: 2026-12-04
 
 How to run, watch and deploy the relay. Listener and identity settings are
 in the [README](../README.md#configuration); limits are below. To run a
@@ -257,6 +257,15 @@ the [staging rehearsal](#staging-rehearsal). With QUIC on (the default
 elsewhere), handshakes have their own pending budget and smaller windows
 ([limits](#limits-and-hardening)).
 
+**The network profile says which transports each relay serves.** Each relay
+entry lists `transports` (`tcp`, optionally `quic`). The app, the monitoring
+observer and the relay mesh dial QUIC only to relays whose entry lists it;
+an entry without the field means both, as before the field existed. A relay
+started with a profile that lists it logs a `TRANSPORT` warning, and
+`doctor` prints a `WARN` line, when its entry and its QUIC setting disagree.
+Turning QUIC on or off on a relay therefore goes with a profile change in
+the app repository, shipped in a coordinated deployment.
+
 ## Deployment (Fly.io)
 
 The `Dockerfile` builds a static musl binary with `rust:1.89-alpine` and runs
@@ -296,7 +305,9 @@ Routine deploys run from CI on `v*` tags or a manual run with
 `target: production` (see
 [CONTRIBUTING.md](../CONTRIBUTING.md#ci-and-releases)). CI deploys
 Frankfurt, probes it from the runner with `probe`, and only on a pass
-deploys and probes Singapore.
+deploys and probes Singapore. The probe pins the PeerId from the app's
+network profile and dials every transport that relay's entry lists, so a
+profile claiming a transport the relay does not serve fails the deploy.
 
 ### Rollback
 
