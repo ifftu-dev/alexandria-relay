@@ -2,11 +2,15 @@
 //! way a client reaches it.
 //!
 //! The probe dials the relay over TCP (and QUIC with `--quic`) from a fresh
-//! client swarm. A transport passes when the connection is established with
-//! the expected PeerId and the relay's Identify arrives with the Alexandria
-//! protocol version, so a pass means an Alexandria relay answered, not just
-//! an open port. Each transport is retried until `--timeout-secs`, so a
-//! machine still booting after a deploy is not reported as down.
+//! client swarm. When the expected PeerId comes from a network profile whose
+//! entry lists `transports`, it dials every transport the entry lists
+//! instead, plus QUIC with `--quic`; an entry without the field is probed as
+//! before, over TCP unless `--quic` is given. A transport passes when the
+//! connection is established with the expected PeerId and the relay's
+//! Identify arrives with the Alexandria protocol version, so a pass means an
+//! Alexandria relay answered, not just an open port. Each transport is
+//! retried until `--timeout-secs`, so a machine still booting after a deploy
+//! is not reported as down.
 //!
 //! The probe starts no relay, needs no relay secrets and writes nothing to
 //! disk.
@@ -27,7 +31,7 @@ use tokio::time::Instant;
 
 use crate::client::{client_swarm, resolve, STEP_TIMEOUT};
 use crate::config::DEFAULT_PORT;
-use crate::profile::NetworkProfile;
+use crate::profile::{NetworkProfile, Transport};
 use crate::swarm::IDENTIFY_PROTOCOL_VERSION;
 
 /// Pause between attempts on one transport.
@@ -53,7 +57,9 @@ pub struct ProbeArgs {
     pub peer_id: Option<PeerId>,
 
     /// Network profile JSON to take the expected PeerId from: the relay
-    /// entry whose `dns_name` equals --host. Used when --peer-id is not given
+    /// entry whose `dns_name` equals --host. Used when --peer-id is not
+    /// given; the transports to dial then default to the entry's
+    /// `transports`
     #[arg(long)]
     pub network_profile: Option<PathBuf>,
 
@@ -64,7 +70,8 @@ pub struct ProbeArgs {
     #[arg(long)]
     pub health_url: Option<String>,
 
-    /// Also dial QUIC. Leave it off for relays on Fly, which carry no QUIC
+    /// Also dial QUIC, whatever the network profile entry lists. Leave it
+    /// off for relays on Fly, which carry no QUIC
     #[arg(long)]
     pub quic: bool,
 
@@ -115,33 +122,29 @@ impl fmt::Display for ProbeReport {
     }
 }
 
-/// A transport the probe dials.
-#[derive(Clone, Copy)]
-enum ProbeTransport {
-    Tcp,
-    Quic,
+/// `host` dialled on `port` over `transport`, without `/p2p`.
+fn transport_addr(transport: Transport, host: &Host, port: u16) -> Multiaddr {
+    let mut addr = Multiaddr::empty().with(host.protocol());
+    match transport {
+        Transport::Tcp => addr.push(Protocol::Tcp(port)),
+        Transport::Quic => {
+            addr.push(Protocol::Udp(port));
+            addr.push(Protocol::QuicV1);
+        }
+    }
+    addr
 }
 
-impl ProbeTransport {
-    fn label(self) -> &'static str {
-        match self {
-            ProbeTransport::Tcp => "tcp",
-            ProbeTransport::Quic => "quic",
-        }
+/// The transports to dial: those the profile entry lists when it lists any
+/// (`listed`), else TCP; plus QUIC when `quic` (the `--quic` flag).
+fn probe_transports(listed: Option<&[Transport]>, quic: bool) -> Vec<Transport> {
+    let mut transports = listed.map_or_else(|| vec![Transport::Tcp], <[_]>::to_vec);
+    // The profile reader guarantees `tcp` is listed; dial it first.
+    transports.sort_by_key(|t| *t != Transport::Tcp);
+    if quic && !transports.contains(&Transport::Quic) {
+        transports.push(Transport::Quic);
     }
-
-    /// `host` dialled on `port` over this transport, without `/p2p`.
-    fn addr(self, host: &Host, port: u16) -> Multiaddr {
-        let mut addr = Multiaddr::empty().with(host.protocol());
-        match self {
-            ProbeTransport::Tcp => addr.push(Protocol::Tcp(port)),
-            ProbeTransport::Quic => {
-                addr.push(Protocol::Udp(port));
-                addr.push(Protocol::QuicV1);
-            }
-        }
-        addr
-    }
+    transports
 }
 
 /// `--host`, parsed.
@@ -177,10 +180,14 @@ pub async fn run(args: ProbeArgs) -> ProbeReport {
         "alexandria-relay probe: {} port {}",
         args.host, args.port
     )];
-    let expected = match expected_peer(&args).await {
-        Ok((peer, source)) => {
+    let (expected, listed) = match expected_peer(&args).await {
+        Ok(Expected {
+            peer,
+            source,
+            transports,
+        }) => {
             lines.push(format!("Expected PeerId: {peer} ({source})"));
-            peer
+            (peer, transports)
         }
         Err(reason) => {
             lines.push(format!("FAIL  expected PeerId: {reason}"));
@@ -193,12 +200,16 @@ pub async fn run(args: ProbeArgs) -> ProbeReport {
 
     let host = Host::parse(&args.host);
     let timeout = Duration::from_secs(args.timeout_secs);
-    let mut transports = vec![ProbeTransport::Tcp];
-    if args.quic {
-        transports.push(ProbeTransport::Quic);
+    let transports = probe_transports(listed.as_deref(), args.quic);
+    if let Some(listed) = &listed {
+        let listed: Vec<&str> = listed.iter().map(|t| t.as_str()).collect();
+        lines.push(format!(
+            "Transports listed in the network profile: {}",
+            listed.join(", ")
+        ));
     }
     let checks = transports.iter().map(|&transport| {
-        let addr = transport.addr(&host, args.port);
+        let addr = transport_addr(transport, &host, args.port);
         async move {
             let outcome = retry(timeout, || attempt(expected, &addr)).await;
             (transport, addr, outcome.map(|((), attempts)| attempts))
@@ -207,7 +218,7 @@ pub async fn run(args: ProbeArgs) -> ProbeReport {
     let mut passed = true;
     for (transport, addr, outcome) in futures::future::join_all(checks).await {
         let shown = addr.with(Protocol::P2p(expected));
-        let label = transport.label();
+        let label = transport.as_str();
         match outcome {
             Ok(attempts) => lines.push(format!(
                 "PASS  {label:<4}  {shown} (Identify {IDENTIFY_PROTOCOL_VERSION}, \
@@ -222,11 +233,26 @@ pub async fn run(args: ProbeArgs) -> ProbeReport {
     ProbeReport { lines, passed }
 }
 
+/// The relay the probe expects to answer.
+struct Expected {
+    /// The PeerId it must answer with.
+    peer: PeerId,
+    /// Where `peer` came from, as the report shows it.
+    source: String,
+    /// The transports its network profile entry lists, when the PeerId came
+    /// from a profile whose entry has the field.
+    transports: Option<Vec<Transport>>,
+}
+
 /// The PeerId the relay must answer with, and where it came from: in order
 /// of precedence `--peer-id`, `--network-profile`, `--health-url`.
-async fn expected_peer(args: &ProbeArgs) -> Result<(PeerId, String), String> {
+async fn expected_peer(args: &ProbeArgs) -> Result<Expected, String> {
     if let Some(peer) = args.peer_id {
-        return Ok((peer, "from --peer-id".to_string()));
+        return Ok(Expected {
+            peer,
+            source: "from --peer-id".to_string(),
+            transports: None,
+        });
     }
     if let Some(path) = &args.network_profile {
         let profile = NetworkProfile::load(path).map_err(|e| e.to_string())?;
@@ -241,17 +267,19 @@ async fn expected_peer(args: &ProbeArgs) -> Result<(PeerId, String), String> {
                     args.host
                 )
             })?;
-        return Ok((
-            relay.peer_id,
-            format!("from the network profile {}", path.display()),
-        ));
+        return Ok(Expected {
+            peer: relay.peer_id,
+            source: format!("from the network profile {}", path.display()),
+            transports: relay.listed_transports.clone(),
+        });
     }
     if let Some(url) = &args.health_url {
         let peer = peer_from_health(url, Duration::from_secs(args.timeout_secs)).await?;
-        return Ok((
+        return Ok(Expected {
             peer,
-            format!("from {url}; not pinned: the relay's own claim is trusted"),
-        ));
+            source: format!("from {url}; not pinned: the relay's own claim is trusted"),
+            transports: None,
+        });
     }
     Err("give --peer-id, --network-profile or --health-url".to_string())
 }
@@ -460,11 +488,8 @@ mod tests {
 
     #[test]
     fn hosts_dial_as_dns4_or_their_own_ip_family() {
-        let addr = |host: &str| {
-            ProbeTransport::Tcp
-                .addr(&Host::parse(host), 4001)
-                .to_string()
-        };
+        let addr =
+            |host: &str| transport_addr(Transport::Tcp, &Host::parse(host), 4001).to_string();
         assert_eq!(
             addr("relay.example.org"),
             "/dns4/relay.example.org/tcp/4001"
@@ -473,10 +498,24 @@ mod tests {
         assert_eq!(addr("2001:db8::1"), "/ip6/2001:db8::1/tcp/4001");
         assert_eq!(addr("[2001:db8::1]"), "/ip6/2001:db8::1/tcp/4001");
         assert_eq!(
-            ProbeTransport::Quic
-                .addr(&Host::parse("relay.example.org"), 4001)
-                .to_string(),
+            transport_addr(Transport::Quic, &Host::parse("relay.example.org"), 4001).to_string(),
             "/dns4/relay.example.org/udp/4001/quic-v1"
         );
+    }
+
+    #[test]
+    fn transports_come_from_the_profile_entry_and_quic_adds_quic() {
+        use Transport::{Quic, Tcp};
+        // No entry list (no profile, or an entry without the field): TCP,
+        // plus QUIC on request, as before the field.
+        assert_eq!(probe_transports(None, false), [Tcp]);
+        assert_eq!(probe_transports(None, true), [Tcp, Quic]);
+        // An entry list is dialled whole.
+        assert_eq!(probe_transports(Some(&[Tcp]), false), [Tcp]);
+        assert_eq!(probe_transports(Some(&[Tcp, Quic]), false), [Tcp, Quic]);
+        assert_eq!(probe_transports(Some(&[Quic, Tcp]), false), [Tcp, Quic]);
+        // `--quic` still adds QUIC, once.
+        assert_eq!(probe_transports(Some(&[Tcp]), true), [Tcp, Quic]);
+        assert_eq!(probe_transports(Some(&[Tcp, Quic]), true), [Tcp, Quic]);
     }
 }

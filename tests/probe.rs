@@ -193,7 +193,18 @@ fn random_peer_id() -> String {
 /// Write a network profile listing `relay_peer` at `localhost:port`, beside
 /// another relay, and return its path.
 fn write_profile(dir: &TempDir, relay_peer: &str, port: &str) -> String {
-    let profile = serde_json::json!({
+    write_profile_with(dir, relay_peer, port, None)
+}
+
+/// [`write_profile`], with `transports` in the probed relay's entry (no
+/// field when `None`).
+fn write_profile_with(
+    dir: &TempDir,
+    relay_peer: &str,
+    port: &str,
+    transports: Option<serde_json::Value>,
+) -> String {
+    let mut profile = serde_json::json!({
         "schema_version": 1,
         "network_id": "probe-test",
         "protocol_namespace": "/alexandria/probe-test",
@@ -212,6 +223,9 @@ fn write_profile(dir: &TempDir, relay_peer: &str, port: &str) -> String {
             }
         ]
     });
+    if let Some(transports) = transports {
+        profile["relays"][1]["transports"] = transports;
+    }
     let path = dir.path().join("network.json");
     std::fs::write(&path, profile.to_string()).expect("write profile");
     path.to_string_lossy().into_owned()
@@ -244,6 +258,121 @@ async fn probe_reads_the_expected_peer_id_from_a_network_profile() {
         )),
         "{text}"
     );
+    // An entry without `transports` is probed as before: TCP alone.
+    assert!(!out.contains("quic"), "{text}");
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_dials_every_transport_the_profile_entry_lists() {
+    let port = port_free_for_tcp_and_udp();
+    let relay = TestRelay::start_with(|c| {
+        c.tcp_port = port;
+        c.quic_port = port;
+    })
+    .await;
+    let peer_id = relay.handle().peer_id().to_string();
+    let port = port.to_string();
+    let dir = TempDir::new();
+    let profile = write_profile_with(
+        &dir,
+        &peer_id,
+        &port,
+        Some(serde_json::json!(["tcp", "quic"])),
+    );
+
+    // No --quic: the entry alone asks for QUIC.
+    let output = probe(&[
+        "--host",
+        "localhost",
+        "--port",
+        &port,
+        "--network-profile",
+        &profile,
+    ])
+    .await;
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    let out = stdout(&output);
+    assert!(
+        out.contains("Transports listed in the network profile: tcp, quic"),
+        "{text}"
+    );
+    assert!(out.contains("PASS  tcp "), "{text}");
+    assert!(
+        out.contains(&format!(
+            "PASS  quic  /dns4/localhost/udp/{port}/quic-v1/p2p/{peer_id}"
+        )),
+        "{text}"
+    );
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_fails_when_the_relay_does_not_serve_a_listed_transport() {
+    // The deploy probe's check: the profile claims QUIC, the relay runs
+    // without it.
+    let relay = TestRelay::start_with(|c| c.quic = false).await;
+    let peer_id = relay.handle().peer_id().to_string();
+    let port = tcp_port(&relay);
+    let dir = TempDir::new();
+    let profile = write_profile_with(
+        &dir,
+        &peer_id,
+        &port,
+        Some(serde_json::json!(["tcp", "quic"])),
+    );
+
+    let output = probe(&[
+        "--host",
+        "localhost",
+        "--port",
+        &port,
+        "--network-profile",
+        &profile,
+        "--timeout-secs",
+        "2",
+    ])
+    .await;
+    let text = output_text(&output);
+    assert!(!output.status.success(), "{text}");
+    let out = stdout(&output);
+    assert!(out.contains("PASS  tcp "), "{text}");
+    assert!(out.contains("FAIL  quic "), "{text}");
+    relay.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn probe_of_a_tcp_only_entry_dials_tcp_alone_and_quic_still_adds_quic() {
+    let port = port_free_for_tcp_and_udp();
+    let relay = TestRelay::start_with(|c| {
+        c.tcp_port = port;
+        c.quic_port = port;
+    })
+    .await;
+    let peer_id = relay.handle().peer_id().to_string();
+    let port = port.to_string();
+    let dir = TempDir::new();
+    let profile = write_profile_with(&dir, &peer_id, &port, Some(serde_json::json!(["tcp"])));
+    let args = [
+        "--host",
+        "localhost",
+        "--port",
+        &port,
+        "--network-profile",
+        &profile,
+    ];
+
+    let output = probe(&args).await;
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(!stdout(&output).contains("PASS  quic"), "{text}");
+
+    let with_quic: Vec<&str> = args.iter().copied().chain(["--quic"]).collect();
+    let output = probe(&with_quic).await;
+    let text = output_text(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(stdout(&output).contains("PASS  quic"), "{text}");
     relay.stop().await;
 }
 

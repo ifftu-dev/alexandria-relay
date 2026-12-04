@@ -2,7 +2,9 @@
 //! configuration and check, from a second in-process swarm, what a client
 //! would see.
 //!
-//! The summary opens with the transports the relay runs. Each advertised
+//! The summary opens with the transports the relay runs and, when the relay
+//! has a network profile that lists it, a warning if that entry's
+//! `transports` disagree with its QUIC setting. Each advertised
 //! external address is dialled over its own transport (TCP, or QUIC when it
 //! is on), a circuit reservation is made to list the address set
 //! reservations carry, the data directory is probed for writes and the admin
@@ -31,6 +33,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::addr::is_quic;
 use crate::client::{client_swarm, resolve, STEP_TIMEOUT};
 use crate::config::{ProxyProtocol, ADMIN_TOKEN_MIN_LEN};
+use crate::profile::NetworkProfile;
 use crate::{start, RelayConfig};
 
 /// What a doctor run found. `Display` is the summary the binary prints.
@@ -66,6 +69,7 @@ pub async fn run(config: RelayConfig) -> DoctorReport {
     let admin_token = config.admin_token.clone();
     let quic = config.quic;
     let proxy_protocol = config.tcp_proxy_protocol;
+    let network_profile = config.network_profile.clone();
 
     let handle = match start(config).await {
         Ok(handle) => handle,
@@ -80,6 +84,13 @@ pub async fn run(config: RelayConfig) -> DoctorReport {
     let peer_id = handle.peer_id();
     lines.push(format!("PeerId: {peer_id}"));
     lines.push(transport_line(quic, proxy_protocol));
+    // `start` has already read and validated the profile.
+    if let Some(warning) = network_profile
+        .and_then(|path| NetworkProfile::load(&path).ok())
+        .and_then(|profile| profile.transport_mismatch(&peer_id, quic))
+    {
+        lines.push(format!("WARN  {warning}"));
+    }
     if proxy_protocol == ProxyProtocol::V2 {
         lines.push(PROXY_NOTE.to_string());
     }
