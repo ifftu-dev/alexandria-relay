@@ -68,7 +68,7 @@ and lookup budgets) are in
 | `--announce` / `RELAY_ANNOUNCE` | off | Publish this relay under the network's relay-discovery key so app nodes find it. Needs `--network-profile`. Advertises connectivity only; grants no receipt-issuer trust |
 | `--generate-key` | — | Print a keypair seed and exit |
 | `doctor` (subcommand) | — | Start with this configuration, dial every advertised address, report, exit non-zero if none answers |
-| `probe` (subcommand) | — | Dial a running relay from another machine, check its PeerId and Identify, exit non-zero on failure ([usage](docs/self-hosting.md#checking-from-outside-probe)) |
+| `probe` (subcommand) | — | Dial a running relay from another machine, check its PeerId and Identify over the transports selected by its profile entry or the probe flags, exit non-zero on failure ([usage](docs/self-hosting.md#checking-from-outside-probe)) |
 | `RELAY_SEED` (env only) | random | 32-byte hex seed for a stable PeerId. Read, then cleared from the environment at startup |
 | `RELAY_ADMIN_TOKEN` (env only) | unset | Bearer token for `/peers`, `/metrics` and `/health/alerts`; at least 16 characters, otherwise those endpoints stay off |
 | `RUST_LOG` (env only) | `info` | Log level |

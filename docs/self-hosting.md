@@ -199,7 +199,9 @@ sudo curl -fsSL -o /etc/alexandria-relay/network.json \
 
 Uncomment `RELAY_NETWORK_PROFILE` in `relay.env` (with Compose, also the
 volume line) and restart. The relay dials the profile's relays, keeps them
-connected and runs Kademlia bootstrap every 5 minutes. Add
+connected and runs Kademlia bootstrap every 5 minutes. The mesh dials TCP
+to every listed relay and adds QUIC when the peer’s `transports` includes
+`quic`. For older entries that omit the field, the mesh tries both. Add
 `RELAY_ANNOUNCE=true` to publish this relay under the network's
 relay-discovery key, so app nodes find it without configuration; announcing
 needs `RELAY_PUBLIC_HOST`, or the record carries no address. Check:
@@ -259,8 +261,11 @@ docker run --rm ghcr.io/ifftu-dev/alexandria-relay:latest \
   probe --host relay.example.org --peer-id <PeerId>
 ```
 
-TCP is always dialled; `--quic` adds QUIC on the same `--port` (default
-4001). `--host` takes a DNS name (dialled over IPv4) or an IPv4 or IPv6
+The probe always dials TCP. With a matching network profile entry, it also
+dials QUIC if that entry lists `quic`. An older entry that omits
+`transports` selects TCP alone for the probe. Pass `--quic` to add QUIC
+regardless of the profile. Both transports use the same `--port`
+(default 4001). `--host` takes a DNS name (dialled over IPv4) or an IPv4 or IPv6
 address, such as `2001:db8::1`. The expected PeerId comes from `--peer-id`,
 or from `--network-profile <file>` (the relay entry whose `dns_name` equals
 the host), or else from `--health-url http://relay.example.org:9090/health`,
