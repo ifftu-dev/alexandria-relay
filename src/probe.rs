@@ -10,7 +10,9 @@
 //! Identify arrives with the Alexandria protocol version, so a pass means an
 //! Alexandria relay answered, not just an open port. Each transport is
 //! retried until `--timeout-secs`, so a machine still booting after a deploy
-//! is not reported as down.
+//! is not reported as down. Each transport that passed is dialled once more
+//! for the key-exchange table (see `src/key_exchange.rs`), with
+//! `--https-origin` as a last row; the table never fails the probe.
 //!
 //! The probe starts no relay, needs no relay secrets and writes nothing to
 //! disk.
@@ -31,6 +33,7 @@ use tokio::time::Instant;
 
 use crate::client::{client_swarm, resolve, STEP_TIMEOUT};
 use crate::config::DEFAULT_PORT;
+use crate::key_exchange;
 use crate::profile::{NetworkProfile, Transport};
 use crate::swarm::IDENTIFY_PROTOCOL_VERSION;
 
@@ -78,6 +81,12 @@ pub struct ProbeArgs {
     /// How long each transport is retried before it fails, in seconds
     #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(1..))]
     pub timeout_secs: u64,
+
+    /// An HTTPS origin (`https://host[:port]`) to add to the key-exchange
+    /// table. Read from a TLS handshake that offers X25519MLKEM768 first,
+    /// skips the certificate check and sends no request
+    #[arg(long)]
+    pub https_origin: Option<String>,
 }
 
 impl ProbeArgs {
@@ -216,20 +225,38 @@ pub async fn run(args: ProbeArgs) -> ProbeReport {
         }
     });
     let mut passed = true;
+    let mut answered = Vec::new();
     for (transport, addr, outcome) in futures::future::join_all(checks).await {
-        let shown = addr.with(Protocol::P2p(expected));
+        let shown = addr.clone().with(Protocol::P2p(expected));
         let label = transport.as_str();
         match outcome {
-            Ok(attempts) => lines.push(format!(
-                "PASS  {label:<4}  {shown} (Identify {IDENTIFY_PROTOCOL_VERSION}, \
-                 attempt {attempts})"
-            )),
+            Ok(attempts) => {
+                lines.push(format!(
+                    "PASS  {label:<4}  {shown} (Identify {IDENTIFY_PROTOCOL_VERSION}, \
+                     attempt {attempts})"
+                ));
+                answered.push((transport, addr));
+            }
             Err(reason) => {
                 passed = false;
                 lines.push(format!("FAIL  {label:<4}  {shown}: {reason}"));
             }
         }
     }
+
+    // Each transport that passed is dialled once more for the table, which
+    // never fails the probe.
+    let dials = answered
+        .into_iter()
+        .map(|(transport, addr)| {
+            let path = match transport {
+                Transport::Tcp => "TCP",
+                Transport::Quic => "QUIC",
+            };
+            (path, addr)
+        })
+        .collect();
+    lines.extend(key_exchange::report(expected, dials, args.https_origin.as_deref()).await);
     ProbeReport { lines, passed }
 }
 

@@ -10,7 +10,7 @@ fn main() {
 
     // The doctor's and the probe's summaries are the output; logs stay at
     // warn unless RUST_LOG asks for more.
-    let default_log = if matches!(command, Some(Command::Doctor | Command::Probe(_))) {
+    let default_log = if matches!(command, Some(Command::Doctor(_) | Command::Probe(_))) {
         "warn"
     } else {
         "info"
@@ -44,8 +44,8 @@ fn main() {
             print!("{report}");
             std::process::exit(if report.passed() { 0 } else { 1 });
         }
-        Some(Command::Doctor) => true,
-        None => false,
+        Some(Command::Doctor(args)) => Some(args),
+        None => None,
     };
 
     let mut config = cli.into_config();
@@ -61,8 +61,8 @@ fn main() {
     config.admin_token = std::env::var("RELAY_ADMIN_TOKEN").ok();
 
     let runtime = runtime();
-    if doctor {
-        let report = runtime.block_on(doctor::run(config));
+    if let Some(args) = doctor {
+        let report = runtime.block_on(doctor::run(config, args));
         print!("{report}");
         std::process::exit(if report.passed() { 0 } else { 1 });
     }

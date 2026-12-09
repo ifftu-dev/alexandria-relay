@@ -132,6 +132,9 @@ async fn probe_passes_over_tcp_and_quic() {
         )),
         "{text}"
     );
+    // Each transport that passed has its key exchange read off the wire.
+    assert!(out.contains("  TCP    noise (X25519)   observed"), "{text}");
+    assert!(out.contains("  QUIC   X25519MLKEM768   observed"), "{text}");
     relay.stop().await;
 }
 

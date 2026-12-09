@@ -692,12 +692,14 @@ pub enum Command {
     /// Start the relay with this configuration, dial each advertised
     /// address over its transport (TCP, or QUIC when on) from a second swarm, make a reservation,
     /// check the data directory and admin token, then exit: 0 when at least
-    /// one advertised address answers. Binds the configured ports, so stop
-    /// a running relay first
-    Doctor,
+    /// one advertised address answers. Prints the key exchange each
+    /// transport negotiated. Binds the configured ports, so stop a running
+    /// relay first
+    Doctor(crate::doctor::DoctorArgs),
     /// Dial a running relay from this machine over TCP (and QUIC with
     /// --quic), check that it answers with the expected PeerId and the
-    /// Alexandria Identify, then exit: 0 when every transport passed. Starts
+    /// Alexandria Identify, print the key exchange each transport
+    /// negotiated, then exit: 0 when every transport passed. Starts
     /// no relay and needs no relay secrets; the relay flags under Options
     /// are ignored
     Probe(crate::probe::ProbeArgs),
