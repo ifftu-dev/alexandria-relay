@@ -7,7 +7,7 @@ use std::net::Ipv6Addr;
 use std::process::Output;
 use std::time::{Duration, Instant};
 
-use common::{TempDir, TestRelay};
+use common::{TempDir, TestRelay, TEST_NAMESPACE};
 use futures::StreamExt;
 use libp2p::swarm::SwarmEvent;
 use libp2p::{identify, tcp, tls, yamux, SwarmBuilder};
@@ -19,12 +19,22 @@ async fn probe(args: &[&str]) -> Output {
 
 /// Run `probe` with `args` and the relay variables `env` set.
 async fn probe_with_env(args: &[&str], env: &[(&str, &str)]) -> Output {
-    tokio::process::Command::new(env!("CARGO_BIN_EXE_alexandria-relay"))
-        .arg("probe")
-        .args(args)
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_alexandria-relay"));
+    cmd.arg("probe");
+    if !args
+        .iter()
+        .any(|flag| *flag == "--network-profile" || *flag == "--protocol-namespace")
+        && args
+            .iter()
+            .any(|flag| *flag == "--peer-id" || *flag == "--health-url")
+    {
+        cmd.args(["--protocol-namespace", TEST_NAMESPACE]);
+    }
+    cmd.args(args)
         .env_remove("RELAY_SEED")
         .env_remove("RELAY_PORT")
         .env_remove("RELAY_NETWORK_PROFILE")
+        .env_remove("RELAY_PROTOCOL_NAMESPACE")
         .env_remove("RELAY_QUIC")
         .envs(env.iter().copied())
         .env("RUST_LOG", "warn")
@@ -209,8 +219,8 @@ fn write_profile_with(
 ) -> String {
     let mut profile = serde_json::json!({
         "schema_version": 1,
-        "network_id": "probe-test",
-        "protocol_namespace": "/alexandria/probe-test",
+        "network_id": "test",
+        "protocol_namespace": TEST_NAMESPACE,
         "relays": [
             {
                 "peer_id": random_peer_id(),
@@ -569,7 +579,7 @@ async fn probe_fails_when_a_non_alexandria_node_answers() {
     let out = stdout(&output);
     assert!(out.contains("FAIL  tcp"), "{text}");
     assert!(out.contains("/ipfs/0.1.0"), "{text}");
-    assert!(out.contains("/alexandria/id/1.0"), "{text}");
+    assert!(out.contains(&format!("{TEST_NAMESPACE}/id/1.0")), "{text}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

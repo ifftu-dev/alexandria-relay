@@ -5,7 +5,7 @@ mod common;
 
 use std::process::{Command, Output};
 
-use common::{TempDir, ADMIN_TOKEN};
+use common::{TempDir, ADMIN_TOKEN, TEST_NAMESPACE};
 
 /// Run `doctor` on loopback with ephemeral ports, plus `extra` flags.
 fn doctor(data_dir: &TempDir, extra: &[&str], admin_token: Option<&str>) -> Output {
@@ -36,13 +36,21 @@ fn doctor_with_seed(
             "0",
         ])
         .arg("--data-dir")
-        .arg(data_dir.path())
-        .args(extra)
+        .arg(data_dir.path());
+    if !extra
+        .iter()
+        .any(|flag| *flag == "--network-profile" || *flag == "--protocol-namespace")
+    {
+        cmd.args(["--protocol-namespace", TEST_NAMESPACE]);
+    }
+    cmd.args(extra)
         .env_remove("RELAY_SEED")
         .env_remove("RELAY_PUBLIC_HOST")
         .env_remove("RELAY_QUIC")
         .env_remove("RELAY_TCP_PROXY_PROTOCOL")
         .env_remove("RELAY_PROXY_HEADER_TIMEOUT_SECS")
+        .env_remove("RELAY_NETWORK_PROFILE")
+        .env_remove("RELAY_PROTOCOL_NAMESPACE")
         .env("RUST_LOG", "warn");
     match admin_token {
         Some(token) => cmd.env("RELAY_ADMIN_TOKEN", token),

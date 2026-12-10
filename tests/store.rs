@@ -8,15 +8,13 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::{TempDir, TestRelay, STEP_TIMEOUT};
+use alexandria_relay::profile::WireProtocols;
+use common::{TempDir, TestRelay, STEP_TIMEOUT, TEST_NAMESPACE};
 use futures::StreamExt;
 use libp2p::kad::{self, store::MemoryStore, GetRecordOk, QueryResult, Quorum, Record, RecordKey};
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::SwarmEvent;
-use libp2p::{tcp, tls, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder};
-
-/// The relay's Kademlia protocol: the wire contract with the app.
-const KAD_PROTOCOL: &str = "/alexandria/kad/1.0";
+use libp2p::{tcp, tls, yamux, Multiaddr, PeerId, Swarm, SwarmBuilder};
 
 /// A libp2p node that only speaks Kademlia, in client mode.
 struct DhtClient {
@@ -34,6 +32,7 @@ fn relay_peer(addr: &Multiaddr) -> PeerId {
 
 impl DhtClient {
     fn new() -> Self {
+        let protocols = WireProtocols::for_namespace(TEST_NAMESPACE).expect("valid test namespace");
         let swarm = SwarmBuilder::with_new_identity()
             .with_tokio()
             .with_tcp(
@@ -44,7 +43,7 @@ impl DhtClient {
             .expect("client TCP transport")
             .with_behaviour(|key| {
                 let peer = key.public().to_peer_id();
-                let config = kad::Config::new(StreamProtocol::new(KAD_PROTOCOL));
+                let config = kad::Config::new(protocols.kademlia.clone());
                 let mut kad = kad::Behaviour::with_config(peer, MemoryStore::new(peer), config);
                 kad.set_mode(Some(kad::Mode::Client));
                 kad

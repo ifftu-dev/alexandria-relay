@@ -6,7 +6,7 @@
 //! 1. **Circuit Relay v2** — NATted peers (phones, laptops behind routers)
 //!    can relay traffic through this node to reach each other.
 //!
-//! 2. **Kademlia DHT** — Uses the private `/alexandria/kad/1.0` protocol.
+//! 2. **Kademlia DHT** — Uses the network-scoped `{protocol_namespace}/kad/1.0` protocol.
 //!    Peers enter the routing table from the routable addresses they report
 //!    through Identify, never from a connection's source address. The relay
 //!    always runs in Kademlia server mode (publicly reachable bootstrap
@@ -109,6 +109,7 @@ pub type StartError = Box<dyn std::error::Error + Send + Sync>;
 /// the relay, without waiting for it.
 pub struct RelayHandle {
     peer_id: PeerId,
+    protocol_namespace: String,
     listen_addrs: Vec<Multiaddr>,
     external_addrs: Vec<Multiaddr>,
     http_addr: SocketAddr,
@@ -121,6 +122,12 @@ impl RelayHandle {
     /// The relay's PeerId.
     pub fn peer_id(&self) -> PeerId {
         self.peer_id
+    }
+
+    /// The validated protocol namespace this relay is running under
+    /// (e.g. `/alexandria/<network_id>`).
+    pub fn protocol_namespace(&self) -> &str {
+        &self.protocol_namespace
     }
 
     /// The libp2p addresses the IPv4 listeners reported at startup, with
@@ -168,6 +175,30 @@ pub async fn start(config: RelayConfig) -> Result<RelayHandle, StartError> {
         Some(path) => Some(profile::NetworkProfile::load(path)?),
         None => None,
     };
+    let namespace = match (&profile, config.protocol_namespace.as_deref()) {
+        (Some(profile), None) => profile.protocol_namespace.clone(),
+        (Some(profile), Some(explicit)) => {
+            let validated = profile::validate_protocol_namespace(explicit)?;
+            if validated != profile.protocol_namespace {
+                return Err(format!(
+                    "--protocol-namespace {validated:?} does not match network profile protocol_namespace {:?}",
+                    profile.protocol_namespace
+                )
+                .into());
+            }
+            validated
+        }
+        (None, Some(explicit)) => profile::validate_protocol_namespace(explicit)?,
+        (None, None) => {
+            return Err(
+                "a protocol namespace is required: pass --network-profile or \
+                 --protocol-namespace (RELAY_NETWORK_PROFILE or RELAY_PROTOCOL_NAMESPACE)"
+                    .into(),
+            );
+        }
+    };
+    let protocols = profile::WireProtocols::for_namespace(&namespace)?;
+    log::info!("Protocol namespace: {}", protocols.namespace);
 
     // ── Keypair ──────────────────────────────────────────────────────
     let keypair = match config.keypair.clone() {
@@ -258,6 +289,7 @@ pub async fn start(config: RelayConfig) -> Result<RelayHandle, StartError> {
         })
     };
 
+    let protocol_namespace = protocols.namespace.clone();
     // ── Swarm ────────────────────────────────────────────────────────
     let started = match swarm::start_swarm(
         &config,
@@ -266,6 +298,7 @@ pub async fn start(config: RelayConfig) -> Result<RelayHandle, StartError> {
         metrics,
         http_addr.port(),
         profile,
+        protocols,
     )
     .await
     {
@@ -283,6 +316,7 @@ pub async fn start(config: RelayConfig) -> Result<RelayHandle, StartError> {
 
     Ok(RelayHandle {
         peer_id,
+        protocol_namespace,
         listen_addrs: started.listen_addrs,
         external_addrs: started.external_addrs,
         http_addr,

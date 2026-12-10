@@ -147,15 +147,30 @@ jobs:
           docker buildx imagetools create --tag "$target" "$SOURCE"
           echo "image=$target" >> "$GITHUB_OUTPUT"
       # The Fly config and the image deploy together: the config's PROXY
-      # header setting must match what the image expects.
+      # header setting must match what the image expects. The protocol
+      # namespace is read from the app's network profile for production
+      # (never copied into this repository) and isolated for staging.
+      - name: Resolve protocol namespace
+        id: namespace
+        env:
+          PIN: ${{ inputs.pin }}
+        run: |
+          if [ "$PIN" = "profile" ]; then
+            curl -fsSL --proto '=https' --retry 3 -o "$RUNNER_TEMP/profile.json" "$PROFILE_URL"
+            ns=$(jq -er '.protocol_namespace' "$RUNNER_TEMP/profile.json")
+          else
+            ns="/alexandria/staging"
+          fi
+          echo "value=$ns" >> "$GITHUB_OUTPUT"
       - name: Deploy
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
           CONFIG: ${{ inputs.config }}
           IMAGE: ${{ steps.fly-image.outputs.image }}
           QUIC: ${{ inputs.quic }}
+          PROTOCOL_NAMESPACE: ${{ steps.namespace.outputs.value }}
         run: |
-          extra=()
+          extra=(--env "RELAY_PROTOCOL_NAMESPACE=$PROTOCOL_NAMESPACE")
           if [ "$QUIC" = "true" ]; then extra+=(--env RELAY_QUIC=true); fi
           flyctl deploy --config "$CONFIG" --image "$IMAGE" "${extra[@]}"
       # The image is pulled here, while the registry login is still needed,
@@ -173,15 +188,15 @@ jobs:
           HOST: ${{ steps.target.outputs.host }}
           PIN: ${{ inputs.pin }}
           PEER_ID: ${{ inputs.peer_id }}
+          PROTOCOL_NAMESPACE: ${{ steps.namespace.outputs.value }}
         run: |
           args=(probe --host "$HOST")
           mounts=()
           if [ "$PIN" = "profile" ]; then
-            curl -fsSL --proto '=https' --retry 3 -o "$RUNNER_TEMP/profile.json" "$PROFILE_URL"
             mounts=(-v "$RUNNER_TEMP/profile.json:/probe/profile.json:ro")
             args+=(--network-profile /probe/profile.json)
           else
-            args+=(--peer-id "$PEER_ID")
+            args+=(--peer-id "$PEER_ID" --protocol-namespace "$PROTOCOL_NAMESPACE")
           fi
           docker run --rm --pull never "${mounts[@]}" "$IMAGE" "${args[@]}"
       # Staging with QUIC on: dial QUIC a few times and record how many got
@@ -192,12 +207,13 @@ jobs:
           IMAGE: ${{ inputs.image }}
           HOST: ${{ steps.target.outputs.host }}
           PEER_ID: ${{ inputs.peer_id }}
+          PROTOCOL_NAMESPACE: ${{ steps.namespace.outputs.value }}
         run: |
           attempts=5
           passed=0
           for i in $(seq "$attempts"); do
             echo "--- attempt $i of $attempts"
-            if docker run --rm --pull never "$IMAGE" probe --host "$HOST" --peer-id "$PEER_ID" --quic --timeout-secs 30; then
+            if docker run --rm --pull never "$IMAGE" probe --host "$HOST" --peer-id "$PEER_ID" --protocol-namespace "$PROTOCOL_NAMESPACE" --quic --timeout-secs 30; then
               passed=$((passed + 1))
             fi
           done

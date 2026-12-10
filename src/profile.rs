@@ -22,7 +22,7 @@ use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
-use libp2p::PeerId;
+use libp2p::{PeerId, StreamProtocol};
 use serde::Deserialize;
 
 /// The profile schema the app parses (`NETWORK_PROFILE_SCHEMA_VERSION` in
@@ -39,6 +39,51 @@ pub struct NetworkProfile {
     pub network_id: String,
     pub protocol_namespace: String,
     pub relays: Vec<ProfileRelay>,
+}
+
+/// Wire protocol identifiers derived from a validated `protocol_namespace`
+/// (e.g. `/alexandria/<network_id>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WireProtocols {
+    pub namespace: String,
+    pub identify: String,
+    pub kademlia: StreamProtocol,
+    pub username_reg: StreamProtocol,
+}
+
+impl WireProtocols {
+    /// Derive all relay wire protocol identifiers from `namespace`.
+    /// Fails closed if `namespace` is not a valid `/alexandria/<network_id>`
+    /// namespace.
+    pub fn for_namespace(namespace: &str) -> Result<Self, ProfileError> {
+        let ns = validate_protocol_namespace(namespace)?;
+        let kademlia = StreamProtocol::try_from_owned(format!("{ns}/kad/1.0"))
+            .map_err(|e| ProfileError(format!("invalid kademlia protocol: {e}")))?;
+        let username_reg = StreamProtocol::try_from_owned(format!(
+            "{ns}/{}",
+            crate::username_reg::PROTOCOL_SUFFIX
+        ))
+        .map_err(|e| ProfileError(format!("invalid username-reg protocol: {e}")))?;
+        Ok(Self {
+            identify: format!("{ns}/id/1.0"),
+            kademlia,
+            username_reg,
+            namespace: ns,
+        })
+    }
+}
+
+/// Validate a standalone `protocol_namespace` value using the exact same
+/// syntax and placeholder rules as a network profile.
+pub fn validate_protocol_namespace(value: &str) -> Result<String, ProfileError> {
+    let Some(network_id) = value.strip_prefix("/alexandria/") else {
+        return invalid(format!(
+            "protocol_namespace {value:?} must start with \"/alexandria/\""
+        ));
+    };
+    validate_identifier("protocol_namespace network id", network_id)?;
+    reject_placeholder(value)?;
+    Ok(value.to_string())
 }
 
 /// One relay listed in the profile.
@@ -155,6 +200,13 @@ impl NetworkProfile {
         let raw: RawProfile =
             serde_json::from_slice(bytes).map_err(|e| ProfileError(format!("JSON: {e}")))?;
         raw.validate()
+    }
+
+    /// Wire protocol identifiers derived from this profile's
+    /// `protocol_namespace`.
+    pub fn wire_protocols(&self) -> WireProtocols {
+        WireProtocols::for_namespace(&self.protocol_namespace)
+            .expect("validated network profile has a valid protocol_namespace")
     }
 
     /// The entry for the relay `peer`, if the profile lists it.
