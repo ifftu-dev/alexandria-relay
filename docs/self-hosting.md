@@ -1,12 +1,14 @@
 # Self-hosting a relay
 
 Status: live
-Updated: 2026-11-19
+Updated: 2026-12-10
 
-How to run an Alexandria relay on your own machine: a VPS with systemd or
-Docker Compose, TLS in front of the HTTP listener, joining the relay mesh,
-checking reachability, scraping metrics, and running behind a proxy. Endpoints, limits and the
-project's own Fly deployment are in [operations.md](operations.md).
+How to run an Alexandria relay on your own machine: the plain-host layout
+(no proxy in front of libp2p, QUIC on, direct client addresses), a VPS with
+systemd or Docker Compose, TLS in front of the HTTP listener, joining the
+relay mesh, checking reachability, scraping metrics, and running behind a
+proxy. Endpoints, limits, plain-host operations and the Fly deployment are
+in [operations.md](operations.md).
 
 ## What a relay does and does not grant
 
@@ -30,11 +32,34 @@ is needed to join the mesh.
   server. IPv6 is optional. Behind a platform proxy, see
   [proxied hosts](#flyio-and-other-proxied-hosts).
 - A DNS name pointing at that address, passed as `RELAY_PUBLIC_HOST`.
-- Inbound ports: `4001/tcp` (libp2p), `4001/udp` (QUIC, unless
-  `RELAY_QUIC=false`) and either
-  `9090/tcp` (HTTP) or `443/tcp` with the reverse proxy below.
+- Inbound ports: `4001/tcp` (libp2p over TLS 1.3 + Yamux), `4001/udp`
+  (libp2p over QUIC v1 / TLS 1.3, unless `RELAY_QUIC=false`) and either
+  `9090/tcp` (HTTP) or `443/tcp` with the reverse proxy below. Both libp2p
+  transports are TLS-only (Noise-only dialers are refused) and negotiate
+  `X25519MLKEM768` with supporting peers.
 - 1 vCPU and 1 GiB of memory; 1 GiB of disk is plenty. The DHT record cap
   sets the memory budget ([numbers](operations.md#dht-records-and-the-store)).
+
+### Plain-host layout
+
+On a plain host with no proxy in front of libp2p:
+
+- **QUIC on:** leave `RELAY_QUIC` unset (defaults to `true`) or set
+  `RELAY_QUIC=true` so the relay listens on both `4001/tcp` and `4001/udp`
+  and advertises TCP and QUIC external addresses.
+- **No PROXY protocol:** leave `RELAY_TCP_PROXY_PROTOCOL` unset (defaults to
+  `off`). Connections arrive with their real client source addresses, so
+  per-IP limits, Identify's observed address and `/peers` (truncated `/24`
+  IPv4 or `/48` IPv6 prefixes) see clients directly.
+- **Public hostname:** set `RELAY_PUBLIC_HOST` so reservation responses
+  carry dialable TCP and QUIC multiaddrs (DNS and resolved IP literals).
+- **Host-disk data directory:** point `RELAY_DATA_DIR` at a writable
+  directory on the host's disk (`/var/lib/alexandria-relay` under systemd,
+  or `/data` mounted from the host in Docker) for `username_registry.db`
+  and its SQLite `-wal`/`-shm` files.
+- **HTTP over TLS (optional):** bind the HTTP listener to loopback with
+  `RELAY_METRICS_BIND=127.0.0.1` behind a local reverse proxy on `443/tcp`
+  that overwrites `RELAY_TRUSTED_PROXY_HEADER` (for example `X-Real-IP`).
 
 Create the relay's identity and admin token once, anywhere the binary runs,
 and keep both secret:
@@ -70,6 +95,9 @@ RELAY_SEED=<64-character hex seed>
 RELAY_ADMIN_TOKEN=<token>
 RELAY_PUBLIC_HOST=relay.example.org
 RELAY_DATA_DIR=/var/lib/alexandria-relay
+# Plain-host defaults (no proxy in front of libp2p):
+#   RELAY_QUIC=true
+#   RELAY_TCP_PROXY_PROTOCOL unset (off)
 # Joining the mesh (see below):
 # RELAY_NETWORK_PROFILE=/etc/alexandria-relay/network.json
 # RELAY_ANNOUNCE=true
@@ -140,9 +168,18 @@ volumes:
   relay-data:
 ```
 
-Host networking keeps client source addresses intact for the per-IP limits
-and lets `RELAY_METRICS_BIND=127.0.0.1` work with a proxy on the host. Use
-the same `relay.env` as above without `RELAY_DATA_DIR` (the image sets it).
+Host networking keeps client source addresses intact on both `4001/tcp` and
+`4001/udp` (published bridge ports NAT client addresses to the container
+gateway, collapsing per-IP limits and `/peers` onto one prefix) and lets
+`RELAY_METRICS_BIND=127.0.0.1` work with a reverse proxy on the host. Use
+the same `relay.env` as above without `RELAY_DATA_DIR` (the image sets
+`RELAY_DATA_DIR=/data`). To store the database in a host directory instead
+of a named volume, replace `relay-data:/data` with a bind mount such as
+`/var/lib/alexandria-relay:/data` and make it writable by uid/gid `10001`:
+
+```sh
+sudo install -d -o 10001 -g 10001 -m 0750 /var/lib/alexandria-relay
+```
 
 ```sh
 chmod 0600 relay.env
@@ -217,11 +254,16 @@ when the app ships a new one.
 
 `alexandria-relay doctor` takes the same flags and environment, starts the
 relay, prints which transports are on, dials each advertised address over
-TCP (and QUIC when on) from a second in-process client, makes a reservation and lists the addresses it carries,
+TCP (and QUIC when on) from a second in-process client, makes a reservation
+and lists the addresses it carries, prints the negotiated key exchange for
+each transport (`X25519MLKEM768` on both TCP and QUIC; add
+`--https-origin https://relay.example.org` to include the HTTPS proxy),
 checks the data directory is writable and tries the admin token against the
-HTTP listener. It exits non-zero when no advertised address answers, or when
-`RELAY_PUBLIC_HOST` is unset. It binds the relay's ports, so stop the relay
-first:
+HTTP listener. On a plain host, expect `Transports: TCP (PROXY protocol
+off), QUIC on`, both TCP and QUIC advertised addresses answering, and
+reservation addresses for both transports. It exits non-zero when no
+advertised address answers, or when `RELAY_PUBLIC_HOST` is unset. It binds
+the relay's ports, so stop the relay first:
 
 ```sh
 sudo systemctl stop alexandria-relay
@@ -251,9 +293,10 @@ through the proxy. Either way, also check from another machine with
 `alexandria-relay probe` dials a running relay the way a client does and
 needs no relay secrets, so run it from any other machine with the binary or
 the image. It passes when the relay answers with the expected PeerId and the
-Alexandria Identify, retrying for up to `--timeout-secs` (default 120), and
-prints one PASS or FAIL line per transport; the exit code is 0 only when
-every transport passed.
+Alexandria Identify, retrying for up to `--timeout-secs` (default 120),
+prints one PASS or FAIL line per transport followed by the negotiated
+key-exchange table (`X25519MLKEM768` on TCP and QUIC, plus `--https-origin`
+when given); the exit code is 0 only when every transport passed.
 
 ```sh
 alexandria-relay probe --host relay.example.org --peer-id <PeerId> --quic
@@ -271,6 +314,17 @@ or from `--network-profile <file>` (the relay entry whose `dns_name` equals
 the host), or else from `--health-url http://relay.example.org:9090/health`,
 in which case the identity is the relay's own claim and the output says it
 was not pinned. `--health-url` takes plain `http://` only.
+
+While a client is connected, verify that the relay sees real client
+addresses rather than a proxy or container bridge address:
+
+```sh
+curl -fsS -H "Authorization: Bearer $RELAY_ADMIN_TOKEN" \
+  https://relay.example.org/peers
+```
+
+Each entry reports the peer's truncated `/24` (IPv4) or `/48` (IPv6)
+`source_prefix` and `has_reservation`.
 
 ## Prometheus
 

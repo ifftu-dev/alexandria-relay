@@ -1,12 +1,12 @@
 # Relay operations
 
 Status: live
-Updated: 2026-12-04
+Updated: 2026-12-10
 
 How to run, watch and deploy the relay. Listener and identity settings are
 in the [README](../README.md#configuration); limits are below. To run a
 relay of your own, start with [self-hosting.md](self-hosting.md); this page
-also covers the project's Fly deployment.
+covers the plain-host layout as well as the Fly deployment.
 
 ## HTTP endpoints
 
@@ -172,6 +172,9 @@ relay-discovery key is a single key, so at most 20 announcing relays are
 listed on any one relay at a time.
 
 Other hardening:
+- libp2p transport security is TLS 1.3 only on both TCP (TLS + Yamux) and
+  QUIC; Noise-only dialers are refused. Both transports negotiate
+  `X25519MLKEM768` with supporting peers.
 - A peer enters the DHT routing table only from the addresses it reports
   through Identify, never from the address its connection came from.
   Private, CGNAT, link-local, ULA, IPv4-mapped, multicast and site-local
@@ -191,6 +194,57 @@ Tuning notes:
   raise if you add observers that fan-dial peers through circuits, since
   each counts as the source peer. With several high-frequency observers, try
   256–512 before the global circuit cap becomes the bottleneck.
+
+## Plain-host layout
+
+A relay on a VM or bare-metal host with a public IP runs with no proxy in
+front of libp2p (setup examples are in
+[self-hosting.md](self-hosting.md#plain-host-layout)):
+
+| Port | Protocol | Use |
+|---|---|---|
+| `4001/tcp` | libp2p, TLS 1.3 + Yamux (no PROXY header) | Relay, Kademlia, Identify, username receipts |
+| `4001/udp` | libp2p, QUIC v1 / TLS 1.3 | Relay, Kademlia, Identify, username receipts |
+| `9090/tcp` | HTTP/1.1 | Health, metrics, peers, username lookups (bind `127.0.0.1` behind a local TLS reverse proxy on `443/tcp`) |
+
+Key settings:
+
+- **`RELAY_QUIC` on** (unset or `true`, the default): binds `4001/udp`
+  alongside `4001/tcp` and advertises both TCP and QUIC in Identify and
+  reservation responses.
+- **`RELAY_TCP_PROXY_PROTOCOL` unset** (`off`, the default): inbound TCP
+  sockets are accepted directly without a PROXY v2 header, and all
+  `proxy_header_*` counters stay at zero.
+- **`RELAY_PUBLIC_HOST` set**: registers the relay's DNS name and its
+  resolved IP literals on both transports so circuit reservations carry
+  dialable TCP and QUIC multiaddrs.
+- **Host-disk data directory**: `RELAY_DATA_DIR` points at persistent local
+  storage (under systemd, `/var/lib/alexandria-relay`; under Docker, `/data`
+  backed by a named volume or a host directory owned by uid/gid `10001`).
+  Because SQLite runs in WAL mode with a single writer, run one relay
+  instance per data directory.
+- **Real client addresses**: with direct host networking (`network_mode:
+  host` in Docker, avoiding container port-mapping NAT), the per-IP
+  connection limiter, libp2p's per-IP reservation and circuit limiters,
+  Identify's observed address and `/peers` all see real client addresses.
+  Keep `RELAY_TRUSTED_PROXY_HEADER` unset unless the HTTP listener is bound
+  to `127.0.0.1` behind a reverse proxy that overwrites that header.
+
+Verify a plain-host deployment with:
+
+1. `alexandria-relay doctor` (with the relay stopped, since it binds the
+   configured ports; add `--https-origin https://<relay-host>` when behind a
+   TLS proxy): confirms `Transports: TCP (PROXY protocol off), QUIC on`,
+   both TCP and QUIC advertised addresses reachable, reservation addresses
+   carrying both transports, `X25519MLKEM768` observed on TCP and QUIC,
+   writable data directory and accepted admin token.
+2. `alexandria-relay probe --host <relay-host> --peer-id <PeerId> --quic`
+   from another machine: confirms external reachability, PeerId, Identify
+   and `X25519MLKEM768` on both transports.
+3. `GET /peers` with `Authorization: Bearer $RELAY_ADMIN_TOKEN` while a
+   client is connected: confirms the peer's truncated `/24` or `/48`
+   `source_prefix` matches the client's network rather than a proxy or
+   container bridge address.
 
 ## Client addresses behind a proxy
 
