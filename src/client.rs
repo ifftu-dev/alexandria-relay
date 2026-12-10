@@ -6,8 +6,11 @@
 use std::net::IpAddr;
 use std::time::Duration;
 
+use futures::StreamExt;
 use libp2p::multiaddr::Protocol;
-use libp2p::{noise, tcp, yamux, Multiaddr, Swarm, SwarmBuilder};
+use libp2p::swarm::dial_opts::DialOpts;
+use libp2p::swarm::{dummy, SwarmEvent};
+use libp2p::{noise, tcp, yamux, Multiaddr, PeerId, Swarm, SwarmBuilder};
 
 /// How long one dial, reservation, lookup or HTTP request may take.
 pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -47,6 +50,31 @@ pub(crate) async fn resolve(addr: &Multiaddr) -> Result<Multiaddr, String> {
         });
     }
     Ok(out)
+}
+
+/// Dial `peer` at `target` from a fresh swarm and wait until the connection
+/// is established.
+pub(crate) async fn connect(peer: PeerId, target: Multiaddr) -> Result<(), String> {
+    let mut swarm = client_swarm(|_| dummy::Behaviour)?;
+    swarm
+        .dial(DialOpts::peer_id(peer).addresses(vec![target]).build())
+        .map_err(|e| e.to_string())?;
+    let outcome = async {
+        loop {
+            match swarm.select_next_some().await {
+                SwarmEvent::ConnectionEstablished { peer_id, .. } if peer_id == peer => {
+                    return Ok(());
+                }
+                SwarmEvent::OutgoingConnectionError { error, .. } => {
+                    return Err(error.to_string());
+                }
+                _ => {}
+            }
+        }
+    };
+    tokio::time::timeout(STEP_TIMEOUT, outcome)
+        .await
+        .map_err(|_| format!("no answer within {STEP_TIMEOUT:?}"))?
 }
 
 /// A swarm with a fresh identity, TCP and QUIC, and the given behaviour.

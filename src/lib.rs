@@ -77,6 +77,7 @@ mod client;
 pub mod config;
 pub mod doctor;
 mod http;
+mod key_exchange;
 mod mesh;
 pub mod probe;
 pub mod profile;

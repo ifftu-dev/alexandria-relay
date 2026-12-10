@@ -88,6 +88,64 @@ fn doctor_passes_when_every_advertised_address_answers() {
     );
 }
 
+/// A loopback TLS server with rustls's `aws-lc-rs` defaults that completes
+/// one handshake. Returns its origin.
+fn https_server() -> String {
+    use std::sync::Arc;
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
+    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("versions")
+    .with_no_client_auth()
+    .with_single_cert(vec![cert.cert.der().clone()], key)
+    .expect("server config");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("local addr").port();
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("accept");
+        let mut conn = rustls::ServerConnection::new(Arc::new(config)).expect("server");
+        while conn.is_handshaking() {
+            if conn.complete_io(&mut socket).is_err() {
+                break;
+            }
+        }
+    });
+    format!("https://127.0.0.1:{port}")
+}
+
+#[test]
+fn doctor_reads_the_key_exchange_of_each_transport_and_an_https_origin() {
+    let dir = TempDir::new();
+    let origin = https_server();
+    let output = doctor(
+        &dir,
+        &["--public-host", "localhost", "--https-origin", &origin],
+        None,
+    );
+    let summary = stdout(&output);
+    assert!(output.status.success(), "{summary}");
+    let table: Vec<&str> = summary
+        .lines()
+        .skip_while(|line| *line != "Key exchange negotiated:")
+        .take(5)
+        .collect();
+    assert_eq!(
+        table,
+        [
+            "Key exchange negotiated:",
+            "  path   key exchange     evidence",
+            "  TCP    noise (X25519)   observed",
+            "  QUIC   X25519MLKEM768   observed",
+            "  HTTPS  X25519MLKEM768   observed",
+        ],
+        "{summary}"
+    );
+}
+
 #[test]
 fn doctor_fails_without_an_external_host() {
     let dir = TempDir::new();

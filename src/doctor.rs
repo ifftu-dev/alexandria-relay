@@ -8,8 +8,11 @@
 //! external address is dialled over its own transport (TCP, or QUIC when it
 //! is on), a circuit reservation is made to list the address set
 //! reservations carry, the data directory is probed for writes and the admin
-//! token is tried against the local HTTP listener. The run passes when at
-//! least one advertised address answers.
+//! token is tried against the local HTTP listener. The first address that
+//! answers on each transport is dialled once more for the key-exchange
+//! table (see `src/key_exchange.rs`), with `--https-origin` as a last
+//! row. The run passes when at least one advertised address answers; the
+//! table never fails it.
 //!
 //! The dials leave from the same host, so a pass shows that the listeners,
 //! the advertised addresses and the PeerId line up. It does not prove that a
@@ -25,14 +28,14 @@ use std::time::Duration;
 
 use futures::StreamExt;
 use libp2p::multiaddr::Protocol;
-use libp2p::swarm::dial_opts::DialOpts;
-use libp2p::swarm::{dummy, SwarmEvent};
+use libp2p::swarm::SwarmEvent;
 use libp2p::{noise, relay, tcp, yamux, Multiaddr, PeerId, SwarmBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::addr::is_quic;
-use crate::client::{client_swarm, resolve, STEP_TIMEOUT};
+use crate::client::{connect, resolve, STEP_TIMEOUT};
 use crate::config::{ProxyProtocol, ADMIN_TOKEN_MIN_LEN};
+use crate::key_exchange;
 use crate::profile::NetworkProfile;
 use crate::{start, RelayConfig};
 
@@ -59,10 +62,21 @@ impl fmt::Display for DoctorReport {
     }
 }
 
+/// `doctor` flags, beside the relay's own.
+#[derive(clap::Args, Debug, Clone, Default, PartialEq, Eq)]
+#[command(next_help_heading = "Doctor")]
+pub struct DoctorArgs {
+    /// An HTTPS origin (`https://host[:port]`) to add to the key-exchange
+    /// table. Read from a TLS handshake that offers X25519MLKEM768 first,
+    /// skips the certificate check and sends no request
+    #[arg(long)]
+    pub https_origin: Option<String>,
+}
+
 /// Start a relay from `config`, check it as described in the module docs,
 /// shut it down and report. The relay binds the configured ports, so a relay
 /// already running on them must be stopped first.
-pub async fn run(config: RelayConfig) -> DoctorReport {
+pub async fn run(config: RelayConfig, args: DoctorArgs) -> DoctorReport {
     let mut lines = vec!["alexandria-relay doctor".to_string()];
     let public_host = config.public_host.clone();
     let data_dir = config.data_dir.clone();
@@ -97,6 +111,7 @@ pub async fn run(config: RelayConfig) -> DoctorReport {
 
     // ── Advertised addresses ─────────────────────────────────────────
     let mut reachable_tcp = None;
+    let mut reachable_quic = None;
     let mut reachable = 0usize;
     let advertised: Vec<Multiaddr> = handle
         .external_addrs()
@@ -120,8 +135,13 @@ pub async fn run(config: RelayConfig) -> DoctorReport {
                 Ok(dialled) => {
                     reachable += 1;
                     let is_tcp = dialled.iter().any(|p| matches!(p, Protocol::Tcp(_)));
-                    if is_tcp && reachable_tcp.is_none() {
-                        reachable_tcp = Some(dialled.clone());
+                    let first = if is_tcp {
+                        &mut reachable_tcp
+                    } else {
+                        &mut reachable_quic
+                    };
+                    if first.is_none() {
+                        *first = Some(dialled.clone());
                     }
                     lines.push(format!("  ok    {addr} (dialled {dialled})"));
                 }
@@ -148,6 +168,13 @@ pub async fn run(config: RelayConfig) -> DoctorReport {
         },
         None => lines.push("Reservation: skipped, no advertised TCP address answered".to_string()),
     }
+
+    // ── Key exchange ─────────────────────────────────────────────────
+    let dials = [("TCP", reachable_tcp), ("QUIC", reachable_quic)]
+        .into_iter()
+        .filter_map(|(path, addr)| Some((path, addr?)))
+        .collect();
+    lines.extend(key_exchange::report(peer_id, dials, args.https_origin.as_deref()).await);
 
     // ── Data directory ───────────────────────────────────────────────
     match probe_writable(&data_dir) {
@@ -206,30 +233,7 @@ const PROXY_NOTE: &str = "Note: PROXY protocol is on, so the relay refuses TCP c
 /// Dial `peer` on `addr` from a fresh swarm. Returns the address dialled.
 async fn dial(peer: PeerId, addr: &Multiaddr) -> Result<Multiaddr, String> {
     let target = resolve(addr).await?;
-    let mut swarm = client_swarm(|_| dummy::Behaviour)?;
-    swarm
-        .dial(
-            DialOpts::peer_id(peer)
-                .addresses(vec![target.clone()])
-                .build(),
-        )
-        .map_err(|e| e.to_string())?;
-    let outcome = async {
-        loop {
-            match swarm.select_next_some().await {
-                SwarmEvent::ConnectionEstablished { peer_id, .. } if peer_id == peer => {
-                    return Ok(());
-                }
-                SwarmEvent::OutgoingConnectionError { error, .. } => {
-                    return Err(error.to_string());
-                }
-                _ => {}
-            }
-        }
-    };
-    tokio::time::timeout(STEP_TIMEOUT, outcome)
-        .await
-        .map_err(|_| format!("no answer within {STEP_TIMEOUT:?}"))??;
+    connect(peer, target.clone()).await?;
     Ok(target)
 }
 
