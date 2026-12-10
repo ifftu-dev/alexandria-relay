@@ -10,7 +10,7 @@ use futures::StreamExt;
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::dial_opts::DialOpts;
 use libp2p::swarm::{dummy, SwarmEvent};
-use libp2p::{noise, tcp, yamux, Multiaddr, PeerId, Swarm, SwarmBuilder};
+use libp2p::{tcp, tls, yamux, Multiaddr, PeerId, Swarm, SwarmBuilder};
 
 /// How long one dial, reservation, lookup or HTTP request may take.
 pub(crate) const STEP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,7 +85,7 @@ pub(crate) fn client_swarm<B: libp2p::swarm::NetworkBehaviour>(
         .with_tokio()
         .with_tcp(
             tcp::Config::default(),
-            noise::Config::new,
+            tls::Config::new,
             yamux::Config::default,
         )
         .map_err(|e| e.to_string())?

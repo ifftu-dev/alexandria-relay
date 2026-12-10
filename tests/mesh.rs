@@ -21,7 +21,7 @@ use libp2p::identity::Keypair;
 use libp2p::kad::{self, store::MemoryStore};
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{noise, tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder};
+use libp2p::{tcp, tls, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder};
 use serde_json::json;
 
 /// A synthetic network-profile document naming `relays` (PeerId, DNS name,
@@ -164,7 +164,7 @@ impl KadClient {
             .with_tokio()
             .with_tcp(
                 tcp::Config::default(),
-                noise::Config::new,
+                tls::Config::new,
                 yamux::Config::default,
             )
             .expect("client TCP transport")

@@ -14,7 +14,7 @@ path = "src/main.rs"
 # P2P — same libp2p version as the main app
 # Only the protocols the relay needs: relay, kad, identify, transports
 libp2p = { version = "0.57.1", features = [
-    "kad", "tcp", "quic", "noise", "yamux",
+    "kad", "tcp", "quic", "tls", "yamux",
     "identify", "relay", "tokio", "ed25519", "macros",
     "request-response", "cbor",
 ] }

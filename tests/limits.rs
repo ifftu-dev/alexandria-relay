@@ -14,7 +14,7 @@ use futures::StreamExt;
 use libp2p::kad::store::MemoryStore;
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::{DialError, NetworkBehaviour, SwarmEvent};
-use libp2p::{identify, kad, noise, tcp, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder};
+use libp2p::{identify, kad, tcp, tls, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The header the Fly proxy sets, and the flag's value-less default.
@@ -177,7 +177,7 @@ async fn dial(relay_addr: &Multiaddr) -> Result<(), String> {
         .with_tokio()
         .with_tcp(
             tcp::Config::default(),
-            noise::Config::new,
+            tls::Config::new,
             yamux::Config::default,
         )
         .expect("dialer TCP transport")
@@ -252,7 +252,7 @@ impl Advertiser {
             .with_tokio()
             .with_tcp(
                 tcp::Config::default(),
-                noise::Config::new,
+                tls::Config::new,
                 yamux::Config::default,
             )
             .expect("advertiser TCP transport")
@@ -290,7 +290,7 @@ async fn addresses_handed_out_for(relay_addr: &Multiaddr, target: PeerId) -> Vec
         .with_tokio()
         .with_tcp(
             tcp::Config::default(),
-            noise::Config::new,
+            tls::Config::new,
             yamux::Config::default,
         )
         .expect("querier TCP transport")

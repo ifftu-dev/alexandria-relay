@@ -176,3 +176,103 @@ async fn a_tcp_connection_is_counted_under_tcp() {
     assert_eq!(json["connections_established"]["quic"], 0, "{body}");
     relay.stop().await;
 }
+
+/// Minimal security upgrade that proposes only `/noise`, without pulling
+/// `libp2p-noise` or `snow` into the dependency tree.
+#[derive(Clone, Debug, Default)]
+struct NoiseOnlyOffer;
+
+impl libp2p::core::UpgradeInfo for NoiseOnlyOffer {
+    type Info = &'static str;
+    type InfoIter = std::iter::Once<Self::Info>;
+
+    fn protocol_info(&self) -> Self::InfoIter {
+        std::iter::once("/noise")
+    }
+}
+
+impl<C> libp2p::core::upgrade::OutboundConnectionUpgrade<C> for NoiseOnlyOffer
+where
+    C: Send + 'static,
+{
+    type Output = (libp2p::PeerId, C);
+    type Error = std::io::Error;
+    type Future = std::future::Ready<Result<Self::Output, Self::Error>>;
+
+    fn upgrade_outbound(self, _socket: C, _info: Self::Info) -> Self::Future {
+        std::future::ready(Err(std::io::Error::other(
+            "relay unexpectedly accepted /noise security upgrade",
+        )))
+    }
+}
+
+impl<C> libp2p::core::upgrade::InboundConnectionUpgrade<C> for NoiseOnlyOffer
+where
+    C: Send + 'static,
+{
+    type Output = (libp2p::PeerId, C);
+    type Error = std::io::Error;
+    type Future = std::future::Ready<Result<Self::Output, Self::Error>>;
+
+    fn upgrade_inbound(self, _socket: C, _info: Self::Info) -> Self::Future {
+        std::future::ready(Err(std::io::Error::other(
+            "peer unexpectedly accepted /noise security upgrade",
+        )))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_noise_only_dialer_is_refused() {
+    use futures::StreamExt;
+    use libp2p::core::muxing::StreamMuxerBox;
+    use libp2p::core::upgrade::Version;
+    use libp2p::swarm::{dummy, DialError, SwarmEvent};
+    use libp2p::{tcp, yamux, SwarmBuilder, Transport};
+
+    let relay = TestRelay::start_with(|c| {
+        c.admin_token = Some(ADMIN_TOKEN.to_string());
+    })
+    .await;
+
+    let noise_transport = tcp::tokio::Transport::new(tcp::Config::default())
+        .upgrade(Version::V1)
+        .authenticate(NoiseOnlyOffer)
+        .multiplex(yamux::Config::default())
+        .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
+
+    let mut dialer = SwarmBuilder::with_new_identity()
+        .with_tokio()
+        .with_other_transport(|_| noise_transport)
+        .expect("noise-only TCP transport")
+        .with_behaviour(|_| dummy::Behaviour)
+        .expect("dummy behaviour")
+        .build();
+
+    dialer.dial(relay.tcp_addr()).expect("start noise dial");
+
+    let error = tokio::time::timeout(common::STEP_TIMEOUT, async {
+        loop {
+            match dialer.select_next_some().await {
+                SwarmEvent::ConnectionEstablished { peer_id, .. } => {
+                    panic!("noise-only dialer unexpectedly connected to {peer_id}");
+                }
+                SwarmEvent::OutgoingConnectionError { error, .. } => return error,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("noise-only dial did not fail in time");
+
+    let error_text = format!("{error:?}");
+    assert!(
+        matches!(error, DialError::Transport(_)) && error_text.contains("Select(Failed)"),
+        "expected multistream-select negotiation failure refusing /noise, got: {error_text}"
+    );
+
+    let (status, body) = relay.get("/metrics", Some(ADMIN_TOKEN)).await;
+    assert_eq!(status, 200, "{body}");
+    let json: serde_json::Value = serde_json::from_str(&body).expect("JSON metrics");
+    assert_eq!(json["connections_established"]["tcp"], 0, "{body}");
+    relay.stop().await;
+}

@@ -1,4 +1,4 @@
-//! The relay's libp2p transport, assembled by hand: TCP with noise and
+//! The relay's libp2p transport, assembled by hand: TCP with TLS and
 //! yamux, plus QUIC when it is switched on.
 //!
 //! The swarm builder's own TCP and QUIC phases take neither a wrapped TCP
@@ -13,7 +13,7 @@ use libp2p::core::transport::Boxed;
 use libp2p::core::upgrade::Version;
 use libp2p::core::Transport;
 use libp2p::identity::Keypair;
-use libp2p::{noise, quic, yamux, PeerId};
+use libp2p::{quic, tls, yamux, PeerId};
 
 use crate::config::{ProxyProtocol, RelayConfig};
 use crate::proxy::{Inbound, ProxyCounters, ProxyTcp};
@@ -44,7 +44,7 @@ pub(crate) fn build(
         .boxed())
 }
 
-/// TCP, upgraded with noise and yamux, as the builder's `with_tcp` would
+/// TCP, upgraded with TLS and yamux, as the builder's `with_tcp` would
 /// build it, behind the PROXY protocol wrapper (a pass-through when
 /// `config.tcp_proxy_protocol` is off).
 fn tcp(
@@ -64,7 +64,7 @@ fn tcp(
     let inner = libp2p::tcp::tokio::Transport::new(libp2p::tcp::Config::default());
     Ok(ProxyTcp::new(inner, inbound, proxy_counters)
         .upgrade(Version::V1Lazy)
-        .authenticate(noise::Config::new(key)?)
+        .authenticate(tls::Config::new(key)?)
         .multiplex(yamux::Config::default())
         .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)))
         .boxed())
