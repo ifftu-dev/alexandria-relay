@@ -18,7 +18,7 @@
 //! ## Security Model
 //!
 //! The relay has NO special authority. It cannot:
-//! - Read encrypted traffic (all peer-to-peer traffic is Noise-encrypted)
+//! - Read encrypted traffic (all peer-to-peer traffic is TLS-encrypted)
 //! - Forge identities (PeerIds are Ed25519 public keys)
 //! - Censor content (it doesn't inspect payloads)
 //! - Grant or deny access (any peer can join the DHT)

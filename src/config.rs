@@ -42,7 +42,7 @@ pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 32;
 
 /// Maximum incoming connections still in the transport handshake.
 ///
-/// The established-connection limits apply only after Noise and the muxer
+/// The established-connection limits apply only after TLS and the muxer
 /// have been negotiated, so without this a flood of half-open connections
 /// holds handshake state with no ceiling at all.
 pub const DEFAULT_MAX_PENDING_INCOMING: u32 = 256;
