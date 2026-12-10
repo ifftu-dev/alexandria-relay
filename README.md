@@ -79,7 +79,7 @@ value.
 
 ## Architecture
 
-TCP (Noise + Yamux, optionally reading a PROXY v2 header) and, unless
+TCP (TLS + Yamux, optionally reading a PROXY v2 header) and, unless
 switched off, QUIC carry Circuit Relay v2, Kademlia and Identify, plus the
 username-receipt request/response protocol. An Axum
 router, served over HTTP/1.1 by hyper with header and request timeouts,
