@@ -138,7 +138,7 @@ fn doctor_reads_the_key_exchange_of_each_transport_and_an_https_origin() {
         [
             "Key exchange negotiated:",
             "  path   key exchange     evidence",
-            "  TCP    noise (X25519)   observed",
+            "  TCP    X25519MLKEM768   observed",
             "  QUIC   X25519MLKEM768   observed",
             "  HTTPS  X25519MLKEM768   observed",
         ],

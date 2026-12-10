@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use common::{TempDir, TestRelay};
 use futures::StreamExt;
 use libp2p::swarm::SwarmEvent;
-use libp2p::{identify, noise, tcp, yamux, SwarmBuilder};
+use libp2p::{identify, tcp, tls, yamux, SwarmBuilder};
 
 /// Run `probe` with `args`.
 async fn probe(args: &[&str]) -> Output {
@@ -133,7 +133,7 @@ async fn probe_passes_over_tcp_and_quic() {
         "{text}"
     );
     // Each transport that passed has its key exchange read off the wire.
-    assert!(out.contains("  TCP    noise (X25519)   observed"), "{text}");
+    assert!(out.contains("  TCP    X25519MLKEM768   observed"), "{text}");
     assert!(out.contains("  QUIC   X25519MLKEM768   observed"), "{text}");
     relay.stop().await;
 }
@@ -526,7 +526,7 @@ async fn probe_fails_when_a_non_alexandria_node_answers() {
         .with_tokio()
         .with_tcp(
             tcp::Config::default(),
-            noise::Config::new,
+            tls::Config::new,
             yamux::Config::default,
         )
         .expect("TCP transport")

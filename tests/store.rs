@@ -13,7 +13,7 @@ use futures::StreamExt;
 use libp2p::kad::{self, store::MemoryStore, GetRecordOk, QueryResult, Quorum, Record, RecordKey};
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::SwarmEvent;
-use libp2p::{noise, tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder};
+use libp2p::{tcp, tls, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder};
 
 /// The relay's Kademlia protocol: the wire contract with the app.
 const KAD_PROTOCOL: &str = "/alexandria/kad/1.0";
@@ -38,7 +38,7 @@ impl DhtClient {
             .with_tokio()
             .with_tcp(
                 tcp::Config::default(),
-                noise::Config::new,
+                tls::Config::new,
                 yamux::Config::default,
             )
             .expect("client TCP transport")

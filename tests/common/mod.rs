@@ -20,7 +20,7 @@ use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, ProtocolSupport};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{
-    identify, noise, relay, tcp, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder,
+    identify, relay, tcp, tls, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -235,7 +235,7 @@ pub async fn identify_relay(relay_addr: &Multiaddr) -> identify::Info {
         .with_tokio()
         .with_tcp(
             tcp::Config::default(),
-            noise::Config::new,
+            tls::Config::new,
             yamux::Config::default,
         )
         .expect("client TCP transport")
@@ -300,11 +300,11 @@ impl TestClient {
             .with_tokio()
             .with_tcp(
                 tcp::Config::default(),
-                noise::Config::new,
+                tls::Config::new,
                 yamux::Config::default,
             )
             .expect("client TCP transport")
-            .with_relay_client(noise::Config::new, yamux::Config::default)
+            .with_relay_client(tls::Config::new, yamux::Config::default)
             .expect("client relay transport")
             .with_behaviour(|_, relay_client| ClientBehaviour::new(relay_client))
             .expect("client behaviour")
@@ -319,12 +319,12 @@ impl TestClient {
             .with_tokio()
             .with_tcp(
                 tcp::Config::default(),
-                noise::Config::new,
+                tls::Config::new,
                 yamux::Config::default,
             )
             .expect("client TCP transport")
             .with_quic()
-            .with_relay_client(noise::Config::new, yamux::Config::default)
+            .with_relay_client(tls::Config::new, yamux::Config::default)
             .expect("client relay transport")
             .with_behaviour(|_, relay_client| ClientBehaviour::new(relay_client))
             .expect("client behaviour")

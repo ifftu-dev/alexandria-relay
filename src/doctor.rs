@@ -29,7 +29,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::SwarmEvent;
-use libp2p::{noise, relay, tcp, yamux, Multiaddr, PeerId, SwarmBuilder};
+use libp2p::{relay, tcp, tls, yamux, Multiaddr, PeerId, SwarmBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::addr::is_quic;
@@ -244,11 +244,11 @@ async fn reserve(peer: PeerId, addr: &Multiaddr) -> Result<Vec<Multiaddr>, Strin
         .with_tokio()
         .with_tcp(
             tcp::Config::default(),
-            noise::Config::new,
+            tls::Config::new,
             yamux::Config::default,
         )
         .map_err(|e| e.to_string())?
-        .with_relay_client(noise::Config::new, yamux::Config::default)
+        .with_relay_client(tls::Config::new, yamux::Config::default)
         .map_err(|e| e.to_string())?
         .with_behaviour(|_, relay_client| relay_client)
         .map_err(|e| e.to_string())?
