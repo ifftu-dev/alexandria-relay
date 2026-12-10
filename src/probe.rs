@@ -34,8 +34,7 @@ use tokio::time::Instant;
 use crate::client::{client_swarm, resolve, STEP_TIMEOUT};
 use crate::config::DEFAULT_PORT;
 use crate::key_exchange;
-use crate::profile::{NetworkProfile, Transport};
-use crate::swarm::IDENTIFY_PROTOCOL_VERSION;
+use crate::profile::{validate_protocol_namespace, NetworkProfile, Transport, WireProtocols};
 
 /// Pause between attempts on one transport.
 const RETRY_PAUSE: Duration = Duration::from_secs(1);
@@ -59,12 +58,18 @@ pub struct ProbeArgs {
     #[arg(long)]
     pub peer_id: Option<PeerId>,
 
-    /// Network profile JSON to take the expected PeerId from: the relay
-    /// entry whose `dns_name` equals --host. Used when --peer-id is not
-    /// given; the transports to dial then default to the entry's
-    /// `transports`
+    /// Network profile JSON to take the expected PeerId and protocol
+    /// namespace from: the relay entry whose `dns_name` equals --host. Used
+    /// when --peer-id is not given; the transports to dial then default to
+    /// the entry's `transports`
     #[arg(long)]
     pub network_profile: Option<PathBuf>,
+
+    /// Protocol namespace (`/alexandria/<network_id>`) expected in the
+    /// relay's Identify version (`{protocol_namespace}/id/1.0`). Taken from
+    /// --network-profile when set; required when --network-profile is unset
+    #[arg(long)]
+    pub protocol_namespace: Option<String>,
 
     /// The relay's plain-HTTP `/health` URL (`http://host:9090/health`), to
     /// take the expected PeerId from when neither --peer-id nor
@@ -101,6 +106,9 @@ impl ProbeArgs {
         }
         if matches.value_source("network_profile") == Some(EnvVariable) {
             self.network_profile = None;
+        }
+        if matches.value_source("protocol_namespace") == Some(EnvVariable) {
+            self.protocol_namespace = None;
         }
         if matches.value_source("quic") == Some(EnvVariable) {
             self.quic = false;
@@ -189,14 +197,15 @@ pub async fn run(args: ProbeArgs) -> ProbeReport {
         "alexandria-relay probe: {} port {}",
         args.host, args.port
     )];
-    let (expected, listed) = match expected_peer(&args).await {
+    let (expected, listed, expected_identify) = match expected_peer(&args).await {
         Ok(Expected {
             peer,
             source,
             transports,
+            identify_protocol,
         }) => {
             lines.push(format!("Expected PeerId: {peer} ({source})"));
-            (peer, transports)
+            (peer, transports, identify_protocol)
         }
         Err(reason) => {
             lines.push(format!("FAIL  expected PeerId: {reason}"));
@@ -219,8 +228,9 @@ pub async fn run(args: ProbeArgs) -> ProbeReport {
     }
     let checks = transports.iter().map(|&transport| {
         let addr = transport_addr(transport, &host, args.port);
+        let expected_identify = expected_identify.as_str();
         async move {
-            let outcome = retry(timeout, || attempt(expected, &addr)).await;
+            let outcome = retry(timeout, || attempt(expected, &addr, expected_identify)).await;
             (transport, addr, outcome.map(|((), attempts)| attempts))
         }
     });
@@ -232,7 +242,7 @@ pub async fn run(args: ProbeArgs) -> ProbeReport {
         match outcome {
             Ok(attempts) => {
                 lines.push(format!(
-                    "PASS  {label:<4}  {shown} (Identify {IDENTIFY_PROTOCOL_VERSION}, \
+                    "PASS  {label:<4}  {shown} (Identify {expected_identify}, \
                      attempt {attempts})"
                 ));
                 answered.push((transport, addr));
@@ -269,20 +279,64 @@ struct Expected {
     /// The transports its network profile entry lists, when the PeerId came
     /// from a profile whose entry has the field.
     transports: Option<Vec<Transport>>,
+    /// The Identify protocol version it must report (`{protocol_namespace}/id/1.0`).
+    identify_protocol: String,
+}
+
+fn resolve_identify_protocol(
+    profile: Option<&NetworkProfile>,
+    explicit_namespace: Option<&str>,
+) -> Result<String, String> {
+    let namespace = match (profile, explicit_namespace) {
+        (Some(profile), None) => profile.protocol_namespace.clone(),
+        (Some(profile), Some(explicit)) => {
+            let validated = validate_protocol_namespace(explicit).map_err(|e| e.to_string())?;
+            if validated != profile.protocol_namespace {
+                return Err(format!(
+                    "--protocol-namespace {validated:?} does not match network profile \
+                     protocol_namespace {:?}",
+                    profile.protocol_namespace
+                ));
+            }
+            validated
+        }
+        (None, Some(explicit)) => {
+            validate_protocol_namespace(explicit).map_err(|e| e.to_string())?
+        }
+        (None, None) => {
+            return Err(
+                "give --network-profile or --protocol-namespace so probe knows the expected \
+                 Identify protocol version"
+                    .to_string(),
+            );
+        }
+    };
+    WireProtocols::for_namespace(&namespace)
+        .map(|p| p.identify)
+        .map_err(|e| e.to_string())
 }
 
 /// The PeerId the relay must answer with, and where it came from: in order
 /// of precedence `--peer-id`, `--network-profile`, `--health-url`.
 async fn expected_peer(args: &ProbeArgs) -> Result<Expected, String> {
     if let Some(peer) = args.peer_id {
+        let profile = match &args.network_profile {
+            Some(path) => Some(NetworkProfile::load(path).map_err(|e| e.to_string())?),
+            None => None,
+        };
+        let identify_protocol =
+            resolve_identify_protocol(profile.as_ref(), args.protocol_namespace.as_deref())?;
         return Ok(Expected {
             peer,
             source: "from --peer-id".to_string(),
             transports: None,
+            identify_protocol,
         });
     }
     if let Some(path) = &args.network_profile {
         let profile = NetworkProfile::load(path).map_err(|e| e.to_string())?;
+        let identify_protocol =
+            resolve_identify_protocol(Some(&profile), args.protocol_namespace.as_deref())?;
         let relay = profile
             .relays
             .iter()
@@ -298,14 +352,18 @@ async fn expected_peer(args: &ProbeArgs) -> Result<Expected, String> {
             peer: relay.peer_id,
             source: format!("from the network profile {}", path.display()),
             transports: relay.listed_transports.clone(),
+            identify_protocol,
         });
     }
     if let Some(url) = &args.health_url {
+        let identify_protocol =
+            resolve_identify_protocol(None, args.protocol_namespace.as_deref())?;
         let peer = peer_from_health(url, Duration::from_secs(args.timeout_secs)).await?;
         return Ok(Expected {
             peer,
             source: format!("from {url}; not pinned: the relay's own claim is trusted"),
             transports: None,
+            identify_protocol,
         });
     }
     Err("give --peer-id, --network-profile or --health-url".to_string())
@@ -421,11 +479,15 @@ where
 }
 
 /// One dial of `addr` from a fresh swarm, through to the relay's Identify.
-async fn attempt(expected: PeerId, addr: &Multiaddr) -> Result<(), AttemptError> {
+async fn attempt(
+    expected: PeerId,
+    addr: &Multiaddr,
+    expected_identify: &str,
+) -> Result<(), AttemptError> {
     let target = resolve(addr).await.map_err(AttemptError::Retry)?;
     let mut swarm = client_swarm(|key| {
         identify::Behaviour::new(identify::Config::new(
-            IDENTIFY_PROTOCOL_VERSION.to_string(),
+            expected_identify.to_string(),
             key.public(),
         ))
     })
@@ -438,12 +500,12 @@ async fn attempt(expected: PeerId, addr: &Multiaddr) -> Result<(), AttemptError>
             SwarmEvent::Behaviour(identify::Event::Received { peer_id, info, .. })
                 if peer_id == expected =>
             {
-                return if info.protocol_version == IDENTIFY_PROTOCOL_VERSION {
+                return if info.protocol_version == expected_identify {
                     Ok(())
                 } else {
                     Err(AttemptError::Final(format!(
                         "not an Alexandria relay: Identify protocol version {:?}, \
-                         expected {IDENTIFY_PROTOCOL_VERSION:?}",
+                         expected {expected_identify:?}",
                         info.protocol_version
                     )))
                 };

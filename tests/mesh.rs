@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use alexandria_relay::profile::WireProtocols;
 use alexandria_relay::{start, RelayConfig};
 use common::{test_config, TempDir, TestRelay, STEP_TIMEOUT};
 use futures::StreamExt;
@@ -21,7 +22,7 @@ use libp2p::identity::Keypair;
 use libp2p::kad::{self, store::MemoryStore};
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{tcp, tls, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder};
+use libp2p::{tcp, tls, yamux, Multiaddr, PeerId, Swarm, SwarmBuilder};
 use serde_json::json;
 
 /// A synthetic network-profile document naming `relays` (PeerId, DNS name,
@@ -118,6 +119,7 @@ impl MeshMember {
             c.tcp_port = port;
             c.quic_port = port;
             c.network_profile = profile;
+            c.protocol_namespace = None;
             c.announce = announce;
             // Gives provider records a dialable address.
             c.public_host = Some("localhost".to_string());
@@ -159,7 +161,8 @@ struct KadClient {
 }
 
 impl KadClient {
-    fn new(via: &Multiaddr) -> Self {
+    fn new(via: &Multiaddr, namespace: &str) -> Self {
+        let protocols = WireProtocols::for_namespace(namespace).expect("valid namespace");
         let mut swarm = SwarmBuilder::with_new_identity()
             .with_tokio()
             .with_tcp(
@@ -170,7 +173,7 @@ impl KadClient {
             .expect("client TCP transport")
             .with_behaviour(|key| {
                 let peer = key.public().to_peer_id();
-                let config = kad::Config::new(StreamProtocol::new("/alexandria/kad/1.0"));
+                let config = kad::Config::new(protocols.kademlia.clone());
                 let mut kademlia =
                     kad::Behaviour::with_config(peer, MemoryStore::new(peer), config);
                 kademlia.set_mode(Some(kad::Mode::Client));
@@ -316,10 +319,10 @@ async fn two_relays_sharing_a_profile_find_each_other() {
 
     // Each relay's routing table holds the other: a client that knows only
     // one of them learns the other from it.
-    let mut via_a = KadClient::new(&relay_a.tcp_addr());
+    let mut via_a = KadClient::new(&relay_a.tcp_addr(), "/alexandria/testnet");
     let found = via_a.closest_peers(b.peer_id()).await;
     assert!(found.contains(&b.peer_id()), "{found:?}");
-    let mut via_b = KadClient::new(&relay_b.tcp_addr());
+    let mut via_b = KadClient::new(&relay_b.tcp_addr(), "/alexandria/testnet");
     let found = via_b.closest_peers(a.peer_id()).await;
     assert!(found.contains(&a.peer_id()), "{found:?}");
 
@@ -360,7 +363,7 @@ async fn an_announcing_relay_is_a_provider_on_its_bootstrap_peer() {
     // the discovery key. The announcement lands shortly after the two relays
     // connect, so ask until it does.
     let key = discovery_key("/alexandria/testnet");
-    let mut client = KadClient::new(&relay_bootstrap.tcp_addr());
+    let mut client = KadClient::new(&relay_bootstrap.tcp_addr(), "/alexandria/testnet");
     let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
     loop {
         let providers = client.providers(key.clone()).await;
@@ -396,7 +399,7 @@ async fn a_relay_alone_in_its_profile_still_announces() {
     let relay = only.start(&path, true).await;
 
     let key = discovery_key("/alexandria/testnet");
-    let mut client = KadClient::new(&relay.tcp_addr());
+    let mut client = KadClient::new(&relay.tcp_addr(), "/alexandria/testnet");
     let deadline = tokio::time::Instant::now() + STEP_TIMEOUT;
     loop {
         let providers = client.providers(key.clone()).await;
@@ -440,6 +443,7 @@ async fn a_relay_that_drops_is_dialled_again() {
     let relay_b = TestRelay::start_with(move |c| {
         c.keypair = Some(keypair);
         c.tcp_port = port;
+        c.protocol_namespace = Some("/alexandria/testnet".to_string());
     })
     .await;
     health_until(&relay_a, "A to reach B again", |h| {

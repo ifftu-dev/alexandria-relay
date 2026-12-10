@@ -97,6 +97,10 @@ pub async fn run(config: RelayConfig, args: DoctorArgs) -> DoctorReport {
     };
     let peer_id = handle.peer_id();
     lines.push(format!("PeerId: {peer_id}"));
+    lines.push(format!(
+        "Protocol namespace: {}",
+        handle.protocol_namespace()
+    ));
     lines.push(transport_line(quic, proxy_protocol));
     // `start` has already read and validated the profile.
     if let Some(warning) = network_profile

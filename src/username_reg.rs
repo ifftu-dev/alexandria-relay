@@ -1,4 +1,4 @@
-//! Username-claim receipts — `/alexandria/username-reg/1.0`.
+//! Username-claim receipts — `{protocol_namespace}/username-reg/1.0`.
 //!
 //! The relay countersigns username claims with a first-seen timestamp,
 //! giving free-tier users a trusted ordering signal (tier 1) between
@@ -20,7 +20,9 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL: &str = "/alexandria/username-reg/1.0";
+/// Protocol suffix appended to the network's `protocol_namespace`
+/// (`{protocol_namespace}/username-reg/1.0`).
+pub const PROTOCOL_SUFFIX: &str = "username-reg/1.0";
 
 /// Grace window before a released username frees up (mirrors the main
 /// app's `RELEASE_GRACE_SECS`).

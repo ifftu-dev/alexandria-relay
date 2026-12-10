@@ -375,6 +375,11 @@ pub struct RelayConfig {
     /// profile's other relays and runs Kademlia bootstrap; without one it
     /// joins no mesh.
     pub network_profile: Option<PathBuf>,
+    /// Protocol namespace (e.g. `/alexandria/<network_id>`) used to scope
+    /// Identify, Kademlia and username-receipt wire protocol IDs. Derived
+    /// automatically from `network_profile` when set; required when
+    /// `network_profile` is unset. If both are given they must match.
+    pub protocol_namespace: Option<String>,
     /// Publish this relay as a provider under the network's relay-discovery
     /// key. Needs `network_profile`. Advertises connectivity only.
     pub announce: bool,
@@ -399,6 +404,7 @@ impl Default for RelayConfig {
             admin_token: None,
             trusted_proxy_header: None,
             network_profile: None,
+            protocol_namespace: None,
             announce: false,
             limits: Limits::default(),
         }
@@ -542,6 +548,18 @@ pub struct Cli {
         help_heading = "Mesh"
     )]
     pub network_profile: Option<PathBuf>,
+
+    /// Protocol namespace (`/alexandria/<network_id>`) scoping Identify,
+    /// Kademlia and username-receipt wire protocol IDs. Taken from
+    /// --network-profile when set; required when --network-profile is unset.
+    /// If both are given they must match
+    #[arg(
+        long,
+        global = true,
+        env = "RELAY_PROTOCOL_NAMESPACE",
+        help_heading = "Mesh"
+    )]
+    pub protocol_namespace: Option<String>,
 
     /// Publish this relay as a provider under the network's relay-discovery
     /// key so app nodes find it without configuration. Needs
@@ -744,6 +762,7 @@ impl Cli {
             admin_token: None,
             trusted_proxy_header: self.trusted_proxy_header,
             network_profile: self.network_profile,
+            protocol_namespace: self.protocol_namespace,
             announce: self.announce,
             limits: Limits {
                 max_connections: self.max_connections,
@@ -829,6 +848,7 @@ mod tests {
         assert_eq!(config.metrics_bind, IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         assert_eq!(config.data_dir, PathBuf::from("./relay-data"));
         assert_eq!(config.network_profile, None, "no profile: no mesh");
+        assert_eq!(config.protocol_namespace, None);
         assert!(!config.announce);
         let secs = Duration::from_secs;
         assert_eq!(
@@ -1080,6 +1100,7 @@ mod tests {
             "RELAY_HTTP_REQUEST_TIMEOUT_SECS",
             "RELAY_HTTP_MAX_CONNECTIONS",
             "RELAY_NETWORK_PROFILE",
+            "RELAY_PROTOCOL_NAMESPACE",
             "RELAY_ANNOUNCE",
             "RELAY_SEED",
             "RELAY_ADMIN_TOKEN",
@@ -1109,6 +1130,7 @@ mod tests {
         let help = Cli::command().render_long_help().to_string();
         for text in [
             "RELAY_NETWORK_PROFILE",
+            "RELAY_PROTOCOL_NAMESPACE",
             "RELAY_ANNOUNCE",
             "advertises connectivity only",
             "no receipt-issuer trust",

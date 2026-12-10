@@ -12,16 +12,15 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use alexandria_relay::username_reg::{self, ReceiptRequest, ReceiptResponse, UsernameClaim};
+use alexandria_relay::profile::WireProtocols;
+use alexandria_relay::username_reg::{ReceiptRequest, ReceiptResponse, UsernameClaim};
 use alexandria_relay::{start, RelayConfig, RelayHandle};
 use ed25519_dalek::{Signer, SigningKey};
 use futures::StreamExt;
 use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, ProtocolSupport};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{
-    identify, relay, tcp, tls, yamux, Multiaddr, PeerId, StreamProtocol, Swarm, SwarmBuilder,
-};
+use libp2p::{identify, relay, tcp, tls, yamux, Multiaddr, PeerId, Swarm, SwarmBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// How long any single wire interaction may take before a test fails.
@@ -29,6 +28,9 @@ pub const STEP_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// An admin token long enough to be accepted.
 pub const ADMIN_TOKEN: &str = "test-admin-token-0123456789";
+
+/// Default protocol namespace used by black-box relay tests.
+pub const TEST_NAMESPACE: &str = "/alexandria/test";
 
 /// A data directory under the system temp dir, removed on drop.
 pub struct TempDir(PathBuf);
@@ -63,6 +65,7 @@ pub fn test_config(data_dir: &Path) -> RelayConfig {
         metrics_bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
         metrics_port: 0,
         data_dir: data_dir.to_path_buf(),
+        protocol_namespace: Some(TEST_NAMESPACE.to_string()),
         ..RelayConfig::default()
     }
 }
@@ -231,6 +234,16 @@ pub fn is_quic(addr: &Multiaddr) -> bool {
 /// Connect to the relay at `relay_addr` (with its `/p2p` suffix) from a
 /// fresh TCP swarm and return the Identify info the relay sends.
 pub async fn identify_relay(relay_addr: &Multiaddr) -> identify::Info {
+    identify_relay_with_namespace(relay_addr, TEST_NAMESPACE).await
+}
+
+/// Connect to the relay at `relay_addr` using the Identify protocol version
+/// derived from `namespace`.
+pub async fn identify_relay_with_namespace(
+    relay_addr: &Multiaddr,
+    namespace: &str,
+) -> identify::Info {
+    let protocols = WireProtocols::for_namespace(namespace).expect("valid test namespace");
     let mut swarm = SwarmBuilder::with_new_identity()
         .with_tokio()
         .with_tcp(
@@ -241,7 +254,7 @@ pub async fn identify_relay(relay_addr: &Multiaddr) -> identify::Info {
         .expect("client TCP transport")
         .with_behaviour(|key| {
             identify::Behaviour::new(identify::Config::new(
-                "/alexandria/id/1.0".to_string(),
+                protocols.identify.clone(),
                 key.public(),
             ))
         })
@@ -275,14 +288,11 @@ pub struct ClientBehaviour {
 }
 
 impl ClientBehaviour {
-    fn new(relay_client: relay::client::Behaviour) -> Self {
+    fn new(relay_client: relay::client::Behaviour, protocols: &WireProtocols) -> Self {
         ClientBehaviour {
             relay_client,
             username_reg: request_response::cbor::Behaviour::new(
-                [(
-                    StreamProtocol::new(username_reg::PROTOCOL),
-                    ProtocolSupport::Outbound,
-                )],
+                [(protocols.username_reg.clone(), ProtocolSupport::Outbound)],
                 request_response::Config::default(),
             ),
         }
@@ -296,6 +306,11 @@ pub struct TestClient {
 
 impl TestClient {
     pub fn new() -> Self {
+        Self::new_for_namespace(TEST_NAMESPACE)
+    }
+
+    pub fn new_for_namespace(namespace: &str) -> Self {
+        let protocols = WireProtocols::for_namespace(namespace).expect("valid test namespace");
         let swarm = SwarmBuilder::with_new_identity()
             .with_tokio()
             .with_tcp(
@@ -306,7 +321,7 @@ impl TestClient {
             .expect("client TCP transport")
             .with_relay_client(tls::Config::new, yamux::Config::default)
             .expect("client relay transport")
-            .with_behaviour(|_, relay_client| ClientBehaviour::new(relay_client))
+            .with_behaviour(|_, relay_client| ClientBehaviour::new(relay_client, &protocols))
             .expect("client behaviour")
             .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
             .build();
@@ -315,6 +330,7 @@ impl TestClient {
 
     /// A client that also speaks QUIC, for dialling the relay's QUIC address.
     pub fn with_quic() -> Self {
+        let protocols = WireProtocols::for_namespace(TEST_NAMESPACE).expect("valid test namespace");
         let swarm = SwarmBuilder::with_new_identity()
             .with_tokio()
             .with_tcp(
@@ -326,7 +342,7 @@ impl TestClient {
             .with_quic()
             .with_relay_client(tls::Config::new, yamux::Config::default)
             .expect("client relay transport")
-            .with_behaviour(|_, relay_client| ClientBehaviour::new(relay_client))
+            .with_behaviour(|_, relay_client| ClientBehaviour::new(relay_client, &protocols))
             .expect("client behaviour")
             .with_swarm_config(|c| c.with_idle_connection_timeout(Duration::from_secs(60)))
             .build();
@@ -409,6 +425,17 @@ impl TestClient {
         relay_addr: &Multiaddr,
         claim: &UsernameClaim,
     ) -> ReceiptResponse {
+        self.request_receipt_result(relay_addr, claim)
+            .await
+            .unwrap_or_else(|error| panic!("receipt request failed: {error}"))
+    }
+
+    /// Send a username-receipt request and return the protocol-level outcome.
+    pub async fn request_receipt_result(
+        &mut self,
+        relay_addr: &Multiaddr,
+        claim: &UsernameClaim,
+    ) -> Result<ReceiptResponse, String> {
         let relay_peer = relay_addr
             .iter()
             .find_map(|p| match p {
@@ -440,12 +467,12 @@ impl TestClient {
                                     response,
                                 },
                             ..
-                        } if id == request_id => return response,
+                        } if id == request_id => return Ok(response),
                         request_response::Event::OutboundFailure {
                             request_id: id,
                             error,
                             ..
-                        } if id == request_id => panic!("receipt request failed: {error}"),
+                        } if id == request_id => return Err(error.to_string()),
                         _ => {}
                     }
                 }

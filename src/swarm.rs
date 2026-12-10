@@ -17,23 +17,19 @@ use libp2p::multiaddr::Protocol;
 use libp2p::request_response::{self, ProtocolSupport};
 use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
-use libp2p::{identify, kad, relay, Multiaddr, PeerId, StreamProtocol, SwarmBuilder};
+use libp2p::{identify, kad, relay, Multiaddr, PeerId, SwarmBuilder};
 use tokio::sync::{mpsc, watch, RwLock};
 
 use crate::addr::{client_bucket, extract_ip, is_globally_routable, is_quic, tcp_and_quic};
 use crate::config::{Limits, RelayConfig, USERNAME_REQUEST_MAX_BYTES};
 use crate::http::RelayMetrics;
 use crate::mesh::{self, Mesh, Resolved};
-use crate::profile::NetworkProfile;
+use crate::profile::{NetworkProfile, WireProtocols};
 use crate::quic_budget::{QuicBudgetExceeded, QuicPendingBudget};
 use crate::rate::RateWindows;
 use crate::store::{MirroredRecord, StoreHandle, MIRROR_PRUNE_INTERVAL};
-use crate::username_reg::{self, ReceiptRequest, ReceiptResponse};
+use crate::username_reg::{ReceiptRequest, ReceiptResponse};
 use crate::StartError;
-
-/// The protocol version the relay's Identify reports. `probe` checks for it,
-/// so a pass means an Alexandria relay answered.
-pub(crate) const IDENTIFY_PROTOCOL_VERSION: &str = "/alexandria/id/1.0";
 
 /// How long startup waits for the IPv4 listeners to report their addresses.
 const LISTEN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -85,7 +81,7 @@ pub(crate) struct RelayBehaviour {
     relay: relay::Behaviour,
     kademlia: kad::Behaviour<MemoryStore>,
     identify: identify::Behaviour,
-    /// Username-claim receipts — `/alexandria/username-reg/1.0`.
+    /// Username-claim receipts — `{protocol_namespace}/username-reg/1.0`.
     /// Inbound only: clients request, the relay countersigns.
     username_reg: request_response::cbor::Behaviour<ReceiptRequest, ReceiptResponse>,
 }
@@ -113,6 +109,7 @@ pub(crate) async fn start_swarm(
     metrics: Arc<RwLock<RelayMetrics>>,
     http_port: u16,
     profile: Option<NetworkProfile>,
+    protocols: WireProtocols,
 ) -> Result<Started, StartError> {
     let local_peer_id = keypair.public().to_peer_id();
     let limits = config.limits.clone();
@@ -129,7 +126,7 @@ pub(crate) async fn start_swarm(
         .with_tokio()
         .with_other_transport(|key| crate::transport::build(key, config, proxy_counters))
         .map_err(|e| format!("transport: {e}"))?
-        .with_behaviour(|key| build_behaviour(key, &limits, hide_listen_addrs))
+        .with_behaviour(|key| build_behaviour(key, &limits, hide_listen_addrs, &protocols))
         .map_err(|e| format!("swarm behaviour: {e}"))?
         .with_swarm_config(|c| {
             c.with_idle_connection_timeout(limits.idle_timeout)
@@ -1030,7 +1027,7 @@ fn accept_provider_announcement(kademlia: &mut kad::Behaviour<MemoryStore>, even
     }
 }
 
-/// Wire codec for `/alexandria/username-reg/1.0`, with the request size capped
+/// Wire codec for `{protocol_namespace}/username-reg/1.0`, with the request size capped
 /// at [`USERNAME_REQUEST_MAX_BYTES`]. A request over the cap is read only up to
 /// the cap, fails to decode, and the stream is dropped without a response.
 type UsernameRegCodec = request_response::cbor::codec::Codec<ReceiptRequest, ReceiptResponse>;
@@ -1046,6 +1043,7 @@ fn build_behaviour(
     key: &libp2p::identity::Keypair,
     limits: &Limits,
     hide_listen_addrs: bool,
+    protocols: &WireProtocols,
 ) -> Result<RelayBehaviour, Box<dyn std::error::Error + Send + Sync>> {
     let local_peer_id = key.public().to_peer_id();
 
@@ -1075,9 +1073,9 @@ fn build_behaviour(
     relay.set_status(Some(relay::Status::Enable));
 
     // ── Kademlia DHT ─────────────────────────────────────────────────
-    // Private Alexandria DHT (`/alexandria/kad/1.0`).
+    // Network-scoped Alexandria DHT (`{protocol_namespace}/kad/1.0`).
     // The relay always runs in server mode — it's the bootstrap node.
-    let mut kademlia_config = kad::Config::new(libp2p::StreamProtocol::new("/alexandria/kad/1.0"));
+    let mut kademlia_config = kad::Config::new(protocols.kademlia.clone());
     kademlia_config.set_query_timeout(limits.kad_query_timeout);
     kademlia_config.set_replication_factor(limits.kad_replication_factor);
     // Cap the in-memory store to prevent unbounded growth
@@ -1100,10 +1098,7 @@ fn build_behaviour(
     // ── Username receipt protocol ────────────────────────────────────
     let username_reg = request_response::cbor::Behaviour::with_codec(
         username_reg_codec(),
-        [(
-            StreamProtocol::new(username_reg::PROTOCOL),
-            ProtocolSupport::Inbound,
-        )],
+        [(protocols.username_reg.clone(), ProtocolSupport::Inbound)],
         request_response::Config::default(),
     );
 
@@ -1111,7 +1106,7 @@ fn build_behaviour(
     // Behind a proxy or NAT the listen addresses are private ones no client
     // can reach; once external addresses exist, those are what clients get.
     let identify = identify::Behaviour::new(
-        identify::Config::new(IDENTIFY_PROTOCOL_VERSION.to_string(), key.public())
+        identify::Config::new(protocols.identify.clone(), key.public())
             .with_push_listen_addr_updates(true)
             .with_hide_listen_addrs(hide_listen_addrs)
             .with_agent_version(format!("alexandria-relay/{}", env!("CARGO_PKG_VERSION"))),
@@ -1130,13 +1125,16 @@ fn build_behaviour(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::username_reg;
     use std::time::Duration;
 
     #[test]
     fn filtered_provider_announcements_are_retained_for_discovery() {
         use libp2p::kad::store::RecordStore;
         let identity = libp2p::identity::Keypair::generate_ed25519();
-        let mut behaviour = build_behaviour(&identity, &Limits::default(), false).unwrap();
+        let protocols = WireProtocols::for_namespace("/alexandria/testnet").unwrap();
+        let mut behaviour =
+            build_behaviour(&identity, &Limits::default(), false, &protocols).unwrap();
         let provider = PeerId::random();
         let key = kad::RecordKey::new(&b"alexandria-discovery-test");
         let address = "/ip4/203.0.113.1/tcp/4001".parse().unwrap();
@@ -1254,7 +1252,9 @@ mod tests {
     fn read_with_relay_codec(request: AppReceiptRequest) -> std::io::Result<ReceiptRequest> {
         use libp2p::request_response::Codec;
         futures::executor::block_on(async {
-            let protocol = StreamProtocol::new(username_reg::PROTOCOL);
+            let protocol = WireProtocols::for_namespace("/alexandria/testnet")
+                .unwrap()
+                .username_reg;
             let mut app_codec = request_response::cbor::codec::Codec::<
                 AppReceiptRequest,
                 ReceiptResponse,

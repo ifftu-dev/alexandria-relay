@@ -8,13 +8,14 @@ mod common;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
+use alexandria_relay::profile::WireProtocols;
 use axum::http::HeaderName;
-use common::{TestRelay, STEP_TIMEOUT};
+use common::{TestRelay, STEP_TIMEOUT, TEST_NAMESPACE};
 use futures::StreamExt;
 use libp2p::kad::store::MemoryStore;
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::{DialError, NetworkBehaviour, SwarmEvent};
-use libp2p::{identify, kad, tcp, tls, yamux, Multiaddr, PeerId, StreamProtocol, SwarmBuilder};
+use libp2p::{identify, kad, tcp, tls, yamux, Multiaddr, PeerId, SwarmBuilder};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// The header the Fly proxy sets, and the flag's value-less default.
@@ -248,6 +249,7 @@ impl Drop for Advertiser {
 
 impl Advertiser {
     async fn connect(relay_addr: &Multiaddr, advertised: Multiaddr) -> Self {
+        let protocols = WireProtocols::for_namespace(TEST_NAMESPACE).expect("valid test namespace");
         let mut swarm = SwarmBuilder::with_new_identity()
             .with_tokio()
             .with_tcp(
@@ -258,7 +260,7 @@ impl Advertiser {
             .expect("advertiser TCP transport")
             .with_behaviour(|key| {
                 identify::Behaviour::new(identify::Config::new(
-                    "/alexandria/id/1.0".to_string(),
+                    protocols.identify.clone(),
                     key.public(),
                 ))
             })
@@ -286,6 +288,7 @@ struct QuerierBehaviour {
 /// it handed out for `target`, read from the dial attempt that follows. An
 /// empty list means the relay did not return `target`.
 async fn addresses_handed_out_for(relay_addr: &Multiaddr, target: PeerId) -> Vec<Multiaddr> {
+    let protocols = WireProtocols::for_namespace(TEST_NAMESPACE).expect("valid test namespace");
     let mut swarm = SwarmBuilder::with_new_identity()
         .with_tokio()
         .with_tcp(
@@ -299,7 +302,7 @@ async fn addresses_handed_out_for(relay_addr: &Multiaddr, target: PeerId) -> Vec
             let mut kad = kad::Behaviour::with_config(
                 peer_id,
                 MemoryStore::new(peer_id),
-                kad::Config::new(StreamProtocol::new("/alexandria/kad/1.0")),
+                kad::Config::new(protocols.kademlia.clone()),
             );
             kad.set_mode(Some(kad::Mode::Client));
             QuerierBehaviour { kad }
