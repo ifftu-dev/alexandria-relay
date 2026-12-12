@@ -1,7 +1,7 @@
 # Relay operations
 
 Status: live
-Updated: 2026-12-10
+Updated: 2026-12-12
 
 How to run, watch and deploy the relay. Listener and identity settings are
 in the [README](../README.md#configuration); limits are below. To run a
@@ -209,6 +209,11 @@ front of libp2p (setup examples are in
 
 Key settings:
 
+- **`RELAY_NETWORK_PROFILE` or `RELAY_PROTOCOL_NAMESPACE` (required):**
+  derives the relay's wire protocol IDs (`{ns}/kad/1.0`, `{ns}/id/1.0` and
+  `{ns}/username-reg/1.0`) from the network's `protocol_namespace`
+  (`/alexandria/<network_id>`). Startup fails closed if neither is set, if
+  the namespace is invalid, or if both are set and disagree.
 - **`RELAY_QUIC` on** (unset or `true`, the default): binds `4001/udp`
   alongside `4001/tcp` and advertises both TCP and QUIC in Identify and
   reservation responses.
@@ -234,13 +239,15 @@ Verify a plain-host deployment with:
 
 1. `alexandria-relay doctor` (with the relay stopped, since it binds the
    configured ports; add `--https-origin https://<relay-host>` when behind a
-   TLS proxy): confirms `Transports: TCP (PROXY protocol off), QUIC on`,
+   TLS proxy): confirms `Protocol namespace: /alexandria/<network_id>`,
+   `Transports: TCP (PROXY protocol off), QUIC on`,
    both TCP and QUIC advertised addresses reachable, reservation addresses
    carrying both transports, `X25519MLKEM768` observed on TCP and QUIC,
    writable data directory and accepted admin token.
-2. `alexandria-relay probe --host <relay-host> --peer-id <PeerId> --quic`
-   from another machine: confirms external reachability, PeerId, Identify
-   and `X25519MLKEM768` on both transports.
+2. `alexandria-relay probe --host <relay-host> --peer-id <PeerId> --protocol-namespace /alexandria/<network_id> --quic`
+   (or `--network-profile <file>`) from another machine: confirms external
+   reachability, PeerId, exact `{ns}/id/1.0` Identify and `X25519MLKEM768`
+   on both transports.
 3. `GET /peers` with `Authorization: Bearer $RELAY_ADMIN_TOKEN` while a
    client is connected: confirms the peer's truncated `/24` or `/48`
    `source_prefix` matches the client's network rather than a proxy or
@@ -343,7 +350,7 @@ First launch of a region:
 fly launch --no-deploy
 fly secrets set RELAY_SEED="<64-char hex seed>" RELAY_ADMIN_TOKEN="<token>"
 fly volumes create relay_data --region <region> --size 1
-fly deploy
+fly deploy --env RELAY_PROTOCOL_NAMESPACE=/alexandria/<network_id>
 fly status && fly logs
 ```
 
@@ -357,11 +364,13 @@ are signed.
 
 Routine deploys run from CI on `v*` tags or a manual run with
 `target: production` (see
-[CONTRIBUTING.md](../CONTRIBUTING.md#ci-and-releases)). CI deploys
-Frankfurt, probes it from the runner with `probe`, and only on a pass
-deploys and probes Singapore. The probe pins the PeerId from the app's
-network profile and dials every transport that relay's entry lists, so a
-profile claiming a transport the relay does not serve fails the deploy.
+[CONTRIBUTING.md](../CONTRIBUTING.md#ci-and-releases)). CI reads
+`protocol_namespace` from the app's network profile and passes it as
+`RELAY_PROTOCOL_NAMESPACE`, deploys Frankfurt, probes it from the runner
+with `probe --network-profile` (checking PeerId, listed transports and exact
+`{ns}/id/1.0` Identify), and only on a pass deploys and probes Singapore.
+A profile claiming a transport or namespace the relay does not serve fails
+the deploy.
 
 ### Rollback
 
@@ -377,14 +386,17 @@ first:
 ```bash
 git show <previous-tag>:<config> > rollback.toml
 fly deploy --config rollback.toml \
-  --image ghcr.io/ifftu-dev/alexandria-relay@sha256:<previous-digest>
-alexandria-relay probe --host <app>.fly.dev --peer-id <PeerId>
+  --image ghcr.io/ifftu-dev/alexandria-relay@sha256:<previous-digest> \
+  --env RELAY_PROTOCOL_NAMESPACE=/alexandria/<network_id>
+alexandria-relay probe --host <app>.fly.dev --network-profile <profile.json>
 rm rollback.toml
 ```
 
 `<config>` is `fly-eu.toml` or `fly.toml`, and `<previous-digest>` the
 digest on the `Image:` line of the previous release's notes (or from
-`docker buildx imagetools inspect` of its version tag). If the probe
+`docker buildx imagetools inspect` of its version tag). You can also pass
+`--peer-id <PeerId> --protocol-namespace /alexandria/<network_id>` to
+`probe` instead of `--network-profile`. If the probe
 fails, stop before the next region. Unlike CI, which copies the image into
 the app's Fly registry, this deploy has Fly pull it from GHCR directly, so
 it needs the GHCR package to stay public (it is today). If it is ever made
@@ -401,9 +413,9 @@ tag, for any release that changes transports or Fly config. The staging
 relay (`fly-staging.toml`, app `alexandria-relay-staging`) matches
 production's TCP service and `[env]`, keeps a UDP service so QUIC can be
 switched on for one check, and stays out of the mesh: no network profile,
-no announce, its own identity. A client connected to both staging and the
-production relays still passes staging's address on through Kademlia, so
-production relays may dial it; that ends with the teardown.
+no announce, its own identity, and its own `RELAY_PROTOCOL_NAMESPACE`
+(`/alexandria/staging`, passed by the workflow so staging wire protocols
+stay isolated from production).
 
 Set it up:
 
@@ -424,9 +436,9 @@ image that candidate published, by digest: the `Image:` line of its release
 notes (for 0.4.0, the `v0.4.0-rc.2` image). Nothing is built or released:
 the job fails before touching Fly if `STAGING_RELAY_PEER_ID` is unset,
 copies that image into the app's Fly registry, deploys it with the tag's
-`fly-staging.toml` and runs the pinned TCP probe. Probes by hand use the
-same image or the candidate's binary: `probe --host
-alexandria-relay-staging.fly.dev --peer-id <PeerId>`. Each item passes
+`fly-staging.toml` and `RELAY_PROTOCOL_NAMESPACE=/alexandria/staging`, and
+runs the pinned TCP probe. Probes by hand use the same image or the
+candidate's binary: `probe --host alexandria-relay-staging.fly.dev --peer-id <PeerId> --protocol-namespace /alexandria/staging`. Each item passes
 before the release tag:
 
 1. The workflow's staging deploy and TCP probe pass.
@@ -475,7 +487,8 @@ drops that relay's reservations; clients reconnect, usually within about 30 s.
 1. `cargo run -- --generate-key` and keep the seed and PeerId.
 2. Copy `fly-eu.toml` with a new `app` and `primary_region`, then
    `fly apps create <app>` and set its secrets as above.
-3. `fly ips allocate-v4 -a <app>` (dedicated), `fly deploy -c <config>`,
+3. `fly ips allocate-v4 -a <app>` (dedicated),
+   `fly deploy -c <config> --env RELAY_PROTOCOL_NAMESPACE=/alexandria/<network_id>`,
    then `fly ips list -a <app>` for the IPv4.
 4. Add the relay (PeerId, DNS name, port, fallback IP, registry origin) to
    `relays`, and its PeerId to `receipt_issuer_keys`, in the app's

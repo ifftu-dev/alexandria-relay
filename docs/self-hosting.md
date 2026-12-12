@@ -1,7 +1,7 @@
 # Self-hosting a relay
 
 Status: live
-Updated: 2026-12-10
+Updated: 2026-12-12
 
 How to run an Alexandria relay on your own machine: the plain-host layout
 (no proxy in front of libp2p, QUIC on, direct client addresses), a VPS with
@@ -44,6 +44,12 @@ is needed to join the mesh.
 
 On a plain host with no proxy in front of libp2p:
 
+- **Protocol namespace (required):** set `RELAY_NETWORK_PROFILE` (to join
+  the mesh and take `protocol_namespace` from the app's network profile) or
+  `RELAY_PROTOCOL_NAMESPACE` (such as `/alexandria/<network_id>`) for a
+  standalone relay. Wire protocol IDs (`{ns}/kad/1.0`, `{ns}/id/1.0` and
+  `{ns}/username-reg/1.0`) are derived from `protocol_namespace`; startup
+  fails closed if neither is set or if both are set and disagree.
 - **QUIC on:** leave `RELAY_QUIC` unset (defaults to `true`) or set
   `RELAY_QUIC=true` so the relay listens on both `4001/tcp` and `4001/udp`
   and advertises TCP and QUIC external addresses.
@@ -95,10 +101,13 @@ RELAY_SEED=<64-character hex seed>
 RELAY_ADMIN_TOKEN=<token>
 RELAY_PUBLIC_HOST=relay.example.org
 RELAY_DATA_DIR=/var/lib/alexandria-relay
+# Protocol namespace (required: set RELAY_NETWORK_PROFILE or RELAY_PROTOCOL_NAMESPACE;
+# startup fails closed if neither is set or if both are set and disagree):
+RELAY_PROTOCOL_NAMESPACE=/alexandria/<network_id>
 # Plain-host defaults (no proxy in front of libp2p):
 #   RELAY_QUIC=true
 #   RELAY_TCP_PROXY_PROTOCOL unset (off)
-# Joining the mesh (see below):
+# Joining the mesh (see below; replaces RELAY_PROTOCOL_NAMESPACE or must match it):
 # RELAY_NETWORK_PROFILE=/etc/alexandria-relay/network.json
 # RELAY_ANNOUNCE=true
 # Behind the reverse proxy (see below):
@@ -235,8 +244,12 @@ sudo curl -fsSL -o /etc/alexandria-relay/network.json \
 ```
 
 Uncomment `RELAY_NETWORK_PROFILE` in `relay.env` (with Compose, also the
-volume line) and restart. The relay dials the profile's relays, keeps them
-connected and runs Kademlia bootstrap every 5 minutes. The mesh dials TCP
+volume line), remove `RELAY_PROTOCOL_NAMESPACE` (or keep it matching the
+profile's `protocol_namespace`, as startup fails closed if they disagree)
+and restart. The relay derives `{ns}/kad/1.0`, `{ns}/id/1.0` and
+`{ns}/username-reg/1.0` from the profile's `protocol_namespace`, dials the
+profile's relays, keeps them connected and runs Kademlia bootstrap every 5
+minutes. The mesh dials TCP
 to every listed relay and adds QUIC when the peer’s `transports` includes
 `quic`. For older entries that omit the field, the mesh tries both. Add
 `RELAY_ANNOUNCE=true` to publish this relay under the network's
@@ -252,8 +265,9 @@ when the app ships a new one.
 
 ## Checking reachability: `doctor`
 
-`alexandria-relay doctor` takes the same flags and environment, starts the
-relay, prints which transports are on, dials each advertised address over
+`alexandria-relay doctor` takes the same flags and environment (including
+`RELAY_NETWORK_PROFILE` or `RELAY_PROTOCOL_NAMESPACE`), starts the
+relay, prints the resolved `Protocol namespace:` and which transports are on, dials each advertised address over
 TCP (and QUIC when on) from a second in-process client, makes a reservation
 and lists the addresses it carries, prints the negotiated key exchange for
 each transport (`X25519MLKEM768` on both TCP and QUIC; add
@@ -292,16 +306,19 @@ through the proxy. Either way, also check from another machine with
 
 `alexandria-relay probe` dials a running relay the way a client does and
 needs no relay secrets, so run it from any other machine with the binary or
-the image. It passes when the relay answers with the expected PeerId and the
-Alexandria Identify, retrying for up to `--timeout-secs` (default 120),
+the image. It requires `--network-profile` or `--protocol-namespace` so it
+knows the exact `{ns}/id/1.0` Identify protocol version to expect (if both
+are given, they must agree; otherwise `probe` fails closed). It passes when
+the relay answers with the expected PeerId and exact `{ns}/id/1.0` Identify,
+retrying for up to `--timeout-secs` (default 120),
 prints one PASS or FAIL line per transport followed by the negotiated
 key-exchange table (`X25519MLKEM768` on TCP and QUIC, plus `--https-origin`
 when given); the exit code is 0 only when every transport passed.
 
 ```sh
-alexandria-relay probe --host relay.example.org --peer-id <PeerId> --quic
+alexandria-relay probe --host relay.example.org --network-profile /etc/alexandria-relay/network.json --quic
 docker run --rm ghcr.io/ifftu-dev/alexandria-relay:latest \
-  probe --host relay.example.org --peer-id <PeerId>
+  probe --host relay.example.org --peer-id <PeerId> --protocol-namespace /alexandria/<network_id>
 ```
 
 The probe always dials TCP. With a matching network profile entry, it also
@@ -313,7 +330,10 @@ address, such as `2001:db8::1`. The expected PeerId comes from `--peer-id`,
 or from `--network-profile <file>` (the relay entry whose `dns_name` equals
 the host), or else from `--health-url http://relay.example.org:9090/health`,
 in which case the identity is the relay's own claim and the output says it
-was not pinned. `--health-url` takes plain `http://` only.
+was not pinned. `--health-url` takes plain `http://` only, and when used
+without `--network-profile` still requires `--protocol-namespace`. `probe`
+ignores `RELAY_PORT`, `RELAY_NETWORK_PROFILE`, `RELAY_PROTOCOL_NAMESPACE`
+and `RELAY_QUIC` from the environment; pass them as flags.
 
 While a client is connected, verify that the relay sees real client
 addresses rather than a proxy or container bridge address:
