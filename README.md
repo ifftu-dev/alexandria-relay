@@ -10,9 +10,11 @@ Relay and bootstrap node for the Alexandria P2P network: one Rust binary
 | Function | How |
 |---|---|
 | NAT traversal | Circuit Relay v2, so mobile and firewalled nodes can accept inbound connections |
-| Peer discovery | Private Kademlia DHT (`/alexandria/kad/1.0`); inbound records are mirrored to disk so they survive restarts |
-| Handshake | Identify announces supported protocols and agent version |
-| Username receipts | Countersigns first-seen username claims over `/alexandria/username-reg/1.0` and serves `GET /username/:name` |
+| Peer discovery | Private Kademlia DHT (`{ns}/kad/1.0`, scoped under `protocol_namespace`); inbound records are mirrored to disk so they survive restarts |
+| Handshake | Identify announces `{ns}/id/1.0`, supported protocols and agent version |
+| Username receipts | Countersigns first-seen username claims over `{ns}/username-reg/1.0` and serves `GET /username/:name` |
+
+Wire protocol IDs are derived from the network's `protocol_namespace` (`/alexandria/<network_id>`), taken from `--network-profile` or `--protocol-namespace`.
 
 ## Why it's safe to run
 
@@ -34,9 +36,9 @@ Relay and bootstrap node for the Alexandria P2P network: one Rust binary
 ## Quick start
 
 ```bash
-cargo run -- --generate-key   # print a new hex seed and its PeerId, then exit
-cargo run -- --port 4001      # libp2p on TCP + QUIC 4001, HTTP on 9090
-curl localhost:9090/health   # from another shell
+cargo run -- --generate-key                                    # print a new hex seed and its PeerId, then exit
+cargo run -- --protocol-namespace /alexandria/dev --port 4001  # libp2p on TCP + QUIC 4001, HTTP on 9090
+curl localhost:9090/health                                     # from another shell
 ```
 
 To run a relay of your own (systemd or Docker Compose, TLS, joining the
@@ -64,18 +66,19 @@ and lookup budgets) are in
 | `--trusted-proxy-header` / `RELAY_TRUSTED_PROXY_HEADER` | unset | Read the HTTP client address from this header (`Fly-Client-IP` when given without a value). Only behind a proxy that overwrites it; see [client addresses](docs/operations.md#client-addresses-behind-a-proxy) |
 | `--public-host` / `RELAY_PUBLIC_HOST` | unset | Public hostname. Advertised (with its resolved IPs) in reservation responses; without it clients reject reservations |
 | `--data-dir` / `RELAY_DATA_DIR` | `./relay-data` | Receipts database and DHT record mirror |
-| `--network-profile` / `RELAY_NETWORK_PROFILE` | unset | The app's network profile JSON. With it the relay dials the profile's other relays, redials them with backoff and runs Kademlia bootstrap every 5 minutes; without it, it joins no mesh |
+| `--network-profile` / `RELAY_NETWORK_PROFILE` | unset | The app's network profile JSON. Provides `protocol_namespace`, dials the profile's other relays with backoff and runs Kademlia bootstrap every 5 minutes; without it, the relay joins no mesh |
+| `--protocol-namespace` / `RELAY_PROTOCOL_NAMESPACE` | unset | Protocol namespace (`/alexandria/<network_id>`) scoping `{ns}/kad/1.0`, `{ns}/id/1.0` and `{ns}/username-reg/1.0`. Taken from `--network-profile` when set; required when `--network-profile` is unset. Startup fails closed if neither is provided or if both are provided and disagree |
 | `--announce` / `RELAY_ANNOUNCE` | off | Publish this relay under the network's relay-discovery key so app nodes find it. Needs `--network-profile`. Advertises connectivity only; grants no receipt-issuer trust |
 | `--generate-key` | — | Print a keypair seed and exit |
 | `doctor` (subcommand) | — | Start with this configuration, dial every advertised address, report, exit non-zero if none answers |
-| `probe` (subcommand) | — | Dial a running relay from another machine, check its PeerId and Identify over the transports selected by its profile entry or the probe flags, exit non-zero on failure ([usage](docs/self-hosting.md#checking-from-outside-probe)) |
+| `probe` (subcommand) | — | Dial a running relay from another machine, check its PeerId and exact `{ns}/id/1.0` Identify over the transports selected by its profile entry or probe flags (requires `--network-profile` or `--protocol-namespace`), exit non-zero on failure ([usage](docs/self-hosting.md#checking-from-outside-probe)) |
 | `RELAY_SEED` (env only) | random | 32-byte hex seed for a stable PeerId. Read, then cleared from the environment at startup |
 | `RELAY_ADMIN_TOKEN` (env only) | unset | Bearer token for `/peers`, `/metrics` and `/health/alerts`; at least 16 characters, otherwise those endpoints stay off |
 | `RUST_LOG` (env only) | `info` | Log level |
 
-Set `RELAY_SEED` and `RELAY_PUBLIC_HOST` in production. Generate an admin
-token with `openssl rand -base64 32`; the monitoring observer needs the same
-value.
+Set `RELAY_SEED`, `RELAY_PUBLIC_HOST` and either `RELAY_NETWORK_PROFILE` or
+`RELAY_PROTOCOL_NAMESPACE` in production. Generate an admin token with
+`openssl rand -base64 32`; the monitoring observer needs the same value.
 
 ## Architecture
 
