@@ -77,7 +77,7 @@ pub const DEFAULT_IP_RATE_WINDOW_SECS: u64 = 60;
 
 /// Maximum username-receipt requests one peer may make per receipt window.
 ///
-/// Generating a fresh `did:key` and a valid claim signature is free and
+/// Generating a fresh DID and a valid claim signature is free and
 /// offline, so without this a single connection can receipt the entire viable
 /// `[a-z0-9_]{3,32}` namespace — and because only the owner can release a
 /// name, squatted names never free up. A real client claims a username once
@@ -189,13 +189,14 @@ pub const DEFAULT_HEALTH_LOG_INTERVAL_SECS: u64 = 300;
 
 /// Largest username-receipt request the codec will read.
 ///
-/// A claim is a few hundred bytes: a username of at most 32 characters, a
-/// fixed-width `did:key`, a 128-character signature, and the app's receipts
-/// list (about 220 bytes per relay that has already countersigned). 8 KiB
-/// leaves room for a few dozen relays. The codec's default is 1 MiB, which
-/// the swarm would otherwise buffer and deserialize for every request.
-/// A wire-format bound, not a tunable.
-pub(crate) const USERNAME_REQUEST_MAX_BYTES: u64 = 8 * 1024;
+/// A `did:peer:4` claim carries a four-key document (~6.5 KiB base58btc),
+/// a 57-character short DID, a 128-character signature, a username of at
+/// most 32 characters, and the app's receipts list (about 220 bytes per
+/// relay that has already countersigned). 32 KiB leaves headroom for the
+/// four-key document plus dozens of relay receipts while staying well below
+/// the codec's 1 MiB default, which the swarm would otherwise buffer and
+/// deserialize for every request. A wire-format bound, not a tunable.
+pub(crate) const USERNAME_REQUEST_MAX_BYTES: u64 = 32 * 1024;
 
 /// What `--announce` does and does not grant, logged at startup when
 /// announcing. The flag's `--help` text says the same.

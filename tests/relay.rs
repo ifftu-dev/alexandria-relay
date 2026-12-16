@@ -7,8 +7,8 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use alexandria_relay::username_reg::ReceiptResponse;
-use common::{port_of, signed_claim, TestClient, TestRelay, ADMIN_TOKEN};
+use alexandria_relay::username_reg::{ReceiptResponse, RelayReceipt};
+use common::{port_of, signed_claim, signed_peer_did_4_claim, TestClient, TestRelay, ADMIN_TOKEN};
 use libp2p::multiaddr::Protocol;
 
 #[tokio::test]
@@ -149,6 +149,71 @@ async fn receipts_follow_first_seen_order() {
     let (status, body) = relay.get("/username/ada_99", None).await;
     assert_eq!(status, 200);
     assert!(body.contains(&first.did), "{body}");
+
+    relay.stop().await;
+}
+
+#[tokio::test]
+async fn did_peer_4_receipts_round_trip_through_wire_store_and_http() {
+    let relay = TestRelay::start().await;
+    let relay_addr = relay.tcp_addr();
+    let mut client = TestClient::new();
+
+    // Realistic four-key did:peer:4 claim (~6.5 KiB did_document) carrying an
+    // existing receipt from another relay, matching what the main app sends.
+    let mut first = signed_peer_did_4_claim(1, "ada_pq", 1_700_000_000);
+    first.receipts.push(RelayReceipt {
+        relay_peer_id: libp2p::PeerId::random().to_string(),
+        received_at: 1_700_000_001,
+        sig: "ab".repeat(64),
+    });
+    let granted = match client.request_receipt(&relay_addr, &first).await {
+        ReceiptResponse::Granted(r) => r,
+        other => panic!("expected Granted, got {other:?}"),
+    };
+    assert_eq!(granted.relay_peer_id, relay.handle().peer_id().to_string());
+
+    // Refreshing preserves original received_at and signature.
+    match client.request_receipt(&relay_addr, &first).await {
+        ReceiptResponse::Granted(again) => {
+            assert_eq!(again.received_at, granted.received_at);
+            assert_eq!(again.sig, granted.sig);
+        }
+        other => panic!("expected the receipt re-issued, got {other:?}"),
+    }
+
+    // A second did:peer:4 claiming the same name is refused with the short DID.
+    let second = signed_peer_did_4_claim(2, "ada_pq", 1_600_000_000);
+    match client.request_receipt(&relay_addr, &second).await {
+        ReceiptResponse::Refused {
+            existing_did,
+            existing_received_at,
+            ..
+        } => {
+            assert_eq!(existing_did, Some(first.did.clone()));
+            assert_eq!(existing_received_at, Some(granted.received_at));
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+
+    // The public HTTP lookup serves the 57-char short did:peer:4zQm...
+    let (status, body) = relay.get("/username/ada_pq", None).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("\"available\":false"), "{body}");
+    assert!(body.contains(&first.did), "{body}");
+
+    // Oversized did_document (fits within 32 KiB wire cap, exceeds doc limit)
+    // is refused immediately without blocking.
+    let mut huge_doc = signed_peer_did_4_claim(3, "carol_pq", 1_700_000_000);
+    huge_doc.did_document = Some(format!("{}:z{}", huge_doc.did, "2".repeat(20_000)));
+    let started = Instant::now();
+    match client.request_receipt(&relay_addr, &huge_doc).await {
+        ReceiptResponse::Refused { reason, .. } => {
+            assert!(reason.starts_with("invalid claim"), "{reason}");
+        }
+        other => panic!("expected Refused, got {other:?}"),
+    }
+    assert!(started.elapsed() < OVERSIZED_DID_BOUND);
 
     relay.stop().await;
 }
