@@ -131,7 +131,9 @@ over QUIC near 256 KiB per round trip. UDP sources are spoofable, so the
 QUIC budget has no per-IP part.
 
 Two bounds are part of the wire format and are not configurable: a username
-receipt request is at most 8 KiB, and its DID at most 64 characters.
+receipt request is at most 32 KiB, and its DID is a 57-character short
+`did:peer:4` paired with a `did_document` of at most 16 KiB (or a legacy
+`did:key` of at most 64 characters).
 
 "Per IP" means per client bucket: the full IPv4 address, or the /64 an IPv6
 address belongs to, since one subscriber holds a whole /64. The relay's
