@@ -1,13 +1,13 @@
 # Self-hosting a relay
 
 Status: live
-Updated: 2026-12-12
+Updated: 2026-12-16
 
 How to run an Alexandria relay on your own machine: the plain-host layout
 (no proxy in front of libp2p, QUIC on, direct client addresses), a VPS with
 systemd or Docker Compose, TLS in front of the HTTP listener, joining the
 relay mesh, checking reachability, scraping metrics, and running behind a
-proxy. Endpoints, limits, plain-host operations and the Fly deployment are
+proxy. Endpoints, limits, plain-host operations and container deployment are
 in [operations.md](operations.md).
 
 ## What a relay does and does not grant
@@ -30,7 +30,7 @@ is needed to join the mesh.
 - A Linux host (amd64 or arm64) with a public IPv4 address that delivers
   connections with their original source address: a VM or bare-metal
   server. IPv6 is optional. Behind a platform proxy, see
-  [proxied hosts](#flyio-and-other-proxied-hosts).
+  [proxied hosts](#proxied-hosts).
 - A DNS name pointing at that address, passed as `RELAY_PUBLIC_HOST`.
 - Inbound ports: `4001/tcp` (libp2p over TLS 1.3 + Yamux), `4001/udp`
   (libp2p over QUIC v1 / TLS 1.3, unless `RELAY_QUIC=false`) and either
@@ -367,24 +367,23 @@ Without the token, `/metrics` answers 404. Prometheus also defaults to port
 9090, so on the relay's own host move one of them
 (`--web.listen-address` or `RELAY_METRICS_PORT`).
 
-## Fly.io and other proxied hosts
+## Proxied hosts
 
-Platforms that put their own proxy in front of TCP (Fly.io among them) hide
-client addresses from the libp2p listener, so the relay's per-IP limits and
-libp2p's per-IP reservation and circuit limits see the proxy instead.
+Platforms that put their own proxy in front of TCP hide client addresses
+from the libp2p listener, so the relay's per-IP limits and libp2p's per-IP
+reservation and circuit limits see the proxy instead.
 
 - **PROXY protocol.** If the proxy can prepend a PROXY protocol v2 header
-  to every TCP connection (Fly: `handlers = ["proxy_proto"]` with
-  `proxy_proto_options = { version = "v2" }` on the 4001 service), set
-  `RELAY_TCP_PROXY_PROTOCOL=v2` and the limits see real clients again. Set
-  it only when every connection to the port comes through that proxy: the
-  relay trusts the header, and refuses any connection without one. Turn
-  both sides on or off together; either one alone refuses every TCP
-  connection. Leave it `off` (the default) on a plain server.
+  to every TCP connection, set `RELAY_TCP_PROXY_PROTOCOL=v2` and the limits
+  see real clients again. Set it only when every connection to the port
+  comes through that proxy: the relay trusts the header, and refuses any
+  connection without one. Turn both sides on or off together; either one
+  alone refuses every TCP connection. Leave it `off` (the default) on a
+  plain server.
 - **QUIC.** Set `RELAY_QUIC=false` where UDP does not reach the relay
   reliably, and drop the UDP port. The relay then binds no UDP port and
-  advertises no QUIC address, so clients don't waste dials on it. QUIC does
-  not work on Fly; keep it on (the default) on a plain server.
+  advertises no QUIC address, so clients don't waste dials on it. Keep it
+  on (the default) on a plain server.
 
 Check the result from outside with `probe` (without `--quic` when QUIC is
 off). The details, and which limits still work without PROXY protocol, are
