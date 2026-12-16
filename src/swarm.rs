@@ -1210,9 +1210,9 @@ mod tests {
             .is_empty());
     }
 
-    /// The request shape the app sends: its claim carries a `receipts` list
-    /// (one per relay that has already countersigned), which the relay's own
-    /// claim type does not model and ignores.
+    /// The request shape the app sends: a short `did:peer:4` with its
+    /// long-form four-key `did_document` (~6.5 KiB) and a `receipts` list
+    /// (one per relay that has already countersigned).
     #[derive(serde::Serialize, serde::Deserialize)]
     struct AppReceiptRequest {
         claim: AppClaim,
@@ -1223,17 +1223,22 @@ mod tests {
         version: u32,
         username: String,
         did: String,
+        did_document: Option<String>,
         claimed_at: i64,
         sig: String,
         receipts: Vec<username_reg::RelayReceipt>,
     }
 
     fn app_request(username: &str, receipts: usize) -> AppReceiptRequest {
+        let short_did = format!("did:peer:4zQm{}", "a".repeat(44));
+        // A canonical four-key did:peer:4 document encodes to ~6.5 KiB.
+        let long_did = format!("{short_did}:z{}", "b".repeat(6_600));
         AppReceiptRequest {
             claim: AppClaim {
                 version: 1,
                 username: username.to_string(),
-                did: format!("did:key:z6Mk{}", "a".repeat(44)),
+                did: short_did,
+                did_document: Some(long_did),
                 claimed_at: 1_700_000_000,
                 sig: "ab".repeat(64),
                 receipts: (0..receipts)
@@ -1272,10 +1277,12 @@ mod tests {
 
     #[test]
     fn the_receipt_codec_reads_a_realistic_claim() {
-        // Thirty relays' receipts is far more than the network runs; it must
-        // still fit, or the cap would refuse real refreshes.
+        // A realistic four-key did:peer:4 document plus thirty relays'
+        // receipts must fit comfortably within USERNAME_REQUEST_MAX_BYTES.
         let decoded = read_with_relay_codec(app_request("ada_99", 30)).unwrap();
         assert_eq!(decoded.claim.username, "ada_99");
+        assert!(decoded.claim.did_document.is_some());
+        assert_eq!(decoded.claim.receipts.len(), 30);
     }
 
     #[test]

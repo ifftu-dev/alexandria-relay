@@ -21,8 +21,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::config::{DEFAULT_KAD_MAX_RECORDS, DEFAULT_KAD_MAX_RECORD_BYTES};
 use crate::username_reg::{
-    canonical_receipt_bytes, countersign, release_frees_at, release_valid, verify_claim,
-    ReceiptResponse, RelayReceipt, UsernameClaim,
+    canonical_did, canonical_receipt_bytes, countersign, release_frees_at, release_valid,
+    verify_claim, ReceiptResponse, RelayReceipt, UsernameClaim,
 };
 
 /// Schema version, kept in SQLite's `user_version`. A database with any
@@ -210,6 +210,7 @@ impl RegistryStore {
         }
 
         let now = unix_now();
+        let claim_did = canonical_did(&claim.did);
 
         let existing: Option<(String, String, i64, String, Option<i64>)> = self
             .conn
@@ -224,7 +225,7 @@ impl RegistryStore {
         if let Some((did, claim_sig, received_at, receipt_sig, released_at)) = existing {
             // A grace-elapsed release frees the row for new claimants.
             if let Some(rel) = released_at {
-                if did != claim.did && now >= release_frees_at(rel) {
+                if did != claim_did && now >= release_frees_at(rel) {
                     let _ = self.conn.execute(
                         "DELETE FROM receipts WHERE username = ?1",
                         [&claim.username],
@@ -232,7 +233,7 @@ impl RegistryStore {
                     return self.handle_receipt(keypair, relay_peer_id, claim);
                 }
             }
-            if did == claim.did {
+            if did == claim_did {
                 // Owner submitting a tombstone: record the release.
                 if claim.release.is_some() && release_valid(claim) {
                     let rel_at = claim.release.as_ref().map(|r| r.released_at).unwrap_or(now);
@@ -286,7 +287,7 @@ impl RegistryStore {
         if let Err(e) = self.conn.execute(
             "INSERT INTO receipts (username, did, claim_sig, received_at, receipt_sig)
              VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![claim.username, claim.did, claim.sig, received_at, sig],
+            rusqlite::params![claim.username, claim_did, claim.sig, received_at, sig],
         ) {
             return ReceiptResponse::refused(format!("store error: {e}"));
         }
@@ -659,8 +660,10 @@ mod tests {
             version: 1,
             username: username.to_string(),
             did,
+            did_document: None,
             claimed_at,
             sig: hex::encode(sig.to_bytes()),
+            receipts: Vec::new(),
             receipt: None,
             anchor: None,
             release: None,
@@ -852,6 +855,106 @@ mod tests {
             s.handle_receipt(&kp, &pid, &other),
             ReceiptResponse::Refused { .. }
         ));
+    }
+
+    #[test]
+    fn did_peer_4_claims_follow_first_seen_and_release_lifecycle() {
+        use crate::username_reg::test_helpers::make_peer_did_4_claim;
+
+        let (mut s, kp, pid) = store();
+        let (key1, mut first) = make_peer_did_4_claim(1, "ada_pq", 1_700_000_000);
+        let r1 = match s.handle_receipt(&kp, &pid, &first) {
+            ReceiptResponse::Granted(r) => r,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+        assert_eq!(
+            s.lookup_username("ada_pq").unwrap().map(|(did, _)| did),
+            Some(first.did.clone())
+        );
+
+        // Competing did:peer:4 is refused with the first holder's short DID.
+        let (_, second) = make_peer_did_4_claim(2, "ada_pq", 1_600_000_000);
+        match s.handle_receipt(&kp, &pid, &second) {
+            ReceiptResponse::Refused {
+                existing_did,
+                existing_received_at,
+                ..
+            } => {
+                assert_eq!(existing_did, Some(first.did.clone()));
+                assert_eq!(existing_received_at, Some(r1.received_at));
+            }
+            other => panic!("expected Refused, got {other:?}"),
+        }
+
+        // Owner releases (grace elapsed at released_at = 0) -> second can claim.
+        let rel_sig = key1.sign(&canonical_release_bytes(&first.username, &first.did, 0));
+        first.release = Some(Release {
+            released_at: 0,
+            sig: hex::encode(rel_sig.to_bytes()),
+        });
+        assert!(matches!(
+            s.handle_receipt(&kp, &pid, &first),
+            ReceiptResponse::Granted(_)
+        ));
+        assert!(s.lookup_username("ada_pq").unwrap().is_none());
+        assert!(matches!(
+            s.handle_receipt(&kp, &pid, &second),
+            ReceiptResponse::Granted(_)
+        ));
+        assert_eq!(
+            s.lookup_username("ada_pq").unwrap().map(|(did, _)| did),
+            Some(second.did)
+        );
+    }
+
+    #[test]
+    fn did_peer_4_long_form_stores_canonical_short_did_and_matches_short_refresh() {
+        use crate::username_reg::test_helpers::{encode_peer_did_4, four_key_input_doc};
+
+        let (mut s, kp, pid) = store();
+        let key = SigningKey::from_bytes(&[4; 32]);
+        let (short, long) = encode_peer_did_4(&four_key_input_doc(&key));
+        let long_sig = key.sign(&canonical_claim_bytes("grace_pq", &long, 1_700_000_000));
+        let long_claim = UsernameClaim {
+            version: 1,
+            username: "grace_pq".to_string(),
+            did: long.clone(),
+            did_document: None,
+            claimed_at: 1_700_000_000,
+            sig: hex::encode(long_sig.to_bytes()),
+            receipts: Vec::new(),
+            receipt: None,
+            anchor: None,
+            release: None,
+        };
+        let r1 = match s.handle_receipt(&kp, &pid, &long_claim) {
+            ReceiptResponse::Granted(r) => r,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+        assert_eq!(
+            s.lookup_username("grace_pq").unwrap().map(|(did, _)| did),
+            Some(short.clone())
+        );
+
+        // Refreshing the same identity in short+doc form keeps the original time.
+        let short_sig = key.sign(&canonical_claim_bytes("grace_pq", &short, 1_700_000_100));
+        let short_claim = UsernameClaim {
+            version: 1,
+            username: "grace_pq".to_string(),
+            did: short,
+            did_document: Some(long),
+            claimed_at: 1_700_000_100,
+            sig: hex::encode(short_sig.to_bytes()),
+            receipts: Vec::new(),
+            receipt: None,
+            anchor: None,
+            release: None,
+        };
+        let r2 = match s.handle_receipt(&kp, &pid, &short_claim) {
+            ReceiptResponse::Granted(r) => r,
+            other => panic!("expected Granted, got {other:?}"),
+        };
+        assert_eq!(r2.received_at, r1.received_at);
     }
 
     #[test]

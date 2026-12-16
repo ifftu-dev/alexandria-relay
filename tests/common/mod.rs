@@ -504,8 +504,64 @@ pub fn signed_claim(seed: u8, username: &str, claimed_at: i64) -> UsernameClaim 
         version: 1,
         username: username.to_string(),
         did,
+        did_document: None,
         claimed_at,
         sig: hex::encode(sig.to_bytes()),
+        receipts: Vec::new(),
+        receipt: None,
+        anchor: None,
+        release: None,
+    }
+}
+
+/// A validly signed `did:peer:4` username claim with a realistic four-key
+/// document (~6.5 KiB encoded), matching the wire contract with the main app.
+pub fn signed_peer_did_4_claim(seed: u8, username: &str, claimed_at: i64) -> UsernameClaim {
+    use sha2::{Digest, Sha256};
+
+    let key = SigningKey::from_bytes(&[seed; 32]);
+    let mut ed_bytes = vec![0xed, 0x01];
+    ed_bytes.extend_from_slice(key.verifying_key().as_bytes());
+    let ed_mb = format!("z{}", bs58::encode(ed_bytes).into_string());
+
+    let doc = serde_json::json!({
+        "@context": [
+            "https://www.w3.org/ns/did/v1",
+            "https://w3id.org/security/multikey/v1"
+        ],
+        "verificationMethod": [
+            { "id": "#key-ed25519", "type": "Multikey", "publicKeyMultibase": ed_mb },
+            { "id": "#key-mldsa65", "type": "Multikey", "publicKeyMultibase": format!("u{}", "A".repeat(2606)) },
+            { "id": "#key-slhdsa192s", "type": "Multikey", "publicKeyMultibase": format!("u{}", "B".repeat(67)) },
+            { "id": "#key-xwing", "type": "Multikey", "publicKeyMultibase": format!("u{}", "C".repeat(1624)) },
+        ],
+        "authentication": ["#key-ed25519"],
+        "assertionMethod": ["#key-ed25519", "#key-mldsa65"],
+        "keyAgreement": ["#key-xwing"],
+    });
+    let compact = serde_json::to_vec(&doc).expect("serialize input doc");
+    let mut payload = Vec::with_capacity(2 + compact.len());
+    payload.extend_from_slice(&[0x80, 0x04]);
+    payload.extend_from_slice(&compact);
+    let encoded_doc = format!("z{}", bs58::encode(payload).into_string());
+
+    let digest = Sha256::digest(encoded_doc.as_bytes());
+    let mut multihash = [0u8; 34];
+    multihash[..2].copy_from_slice(&[0x12, 0x20]);
+    multihash[2..].copy_from_slice(&digest);
+    let short_did = format!("did:peer:4z{}", bs58::encode(multihash).into_string());
+    let long_did = format!("{short_did}:{encoded_doc}");
+
+    let signed = format!("alexandria-username-claim-v1|{username}|{short_did}|{claimed_at}");
+    let sig = key.sign(signed.as_bytes());
+    UsernameClaim {
+        version: 1,
+        username: username.to_string(),
+        did: short_did,
+        did_document: Some(long_did),
+        claimed_at,
+        sig: hex::encode(sig.to_bytes()),
+        receipts: Vec::new(),
         receipt: None,
         anchor: None,
         release: None,
