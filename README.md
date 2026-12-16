@@ -57,13 +57,13 @@ and lookup budgets) are in
 |---|---|---|
 | `--port` / `RELAY_PORT` | `4001` | TCP listen port (`0` = ephemeral) |
 | `--quic-port` / `RELAY_QUIC_PORT` | `4001` | QUIC (UDP) listen port |
-| `--quic` / `RELAY_QUIC` | `true` | Run QUIC alongside TCP. `false` binds no UDP port and advertises no QUIC address; set it where UDP does not reach the relay (Fly.io) |
+| `--quic` / `RELAY_QUIC` | `true` | Run QUIC alongside TCP. `false` binds no UDP port and advertises no QUIC address; set it where UDP does not reach the relay |
 | `--tcp-proxy-protocol` / `RELAY_TCP_PROXY_PROTOCOL` | `off` | `v2`: every inbound TCP connection must open with a PROXY protocol v2 header, whose source address the per-IP limits, Identify and `/peers` use. Only behind a proxy that sends it to every connection; see [client addresses](docs/operations.md#client-addresses-behind-a-proxy) |
 | `--listen-ip4` / `RELAY_LISTEN_IP4` | `0.0.0.0` | IPv4 address the libp2p listeners bind |
 | `--listen-ip6` / `RELAY_LISTEN_IP6` | `::` | IPv6 address the libp2p listeners also bind (best-effort), or `off` |
 | `--metrics-port` / `RELAY_METRICS_PORT` | `9090` | HTTP health, metrics and lookup port |
 | `--metrics-bind` / `RELAY_METRICS_BIND` | `0.0.0.0` | HTTP listen address; `127.0.0.1` keeps it behind a local reverse proxy |
-| `--trusted-proxy-header` / `RELAY_TRUSTED_PROXY_HEADER` | unset | Read the HTTP client address from this header (`Fly-Client-IP` when given without a value). Only behind a proxy that overwrites it; see [client addresses](docs/operations.md#client-addresses-behind-a-proxy) |
+| `--trusted-proxy-header` / `RELAY_TRUSTED_PROXY_HEADER` | unset | Read the HTTP client address from this header (for example `X-Alexandria-Client-IP` or `X-Real-IP`). Only behind a proxy that overwrites it; see [client addresses](docs/operations.md#client-addresses-behind-a-proxy) |
 | `--public-host` / `RELAY_PUBLIC_HOST` | unset | Public hostname. Advertised (with its resolved IPs) in reservation responses; without it clients reject reservations |
 | `--data-dir` / `RELAY_DATA_DIR` | `./relay-data` | Receipts database and DHT record mirror |
 | `--network-profile` / `RELAY_NETWORK_PROFILE` | unset | The app's network profile JSON. Provides `protocol_namespace`, dials the profile's other relays with backoff and runs Kademlia bootstrap every 5 minutes; without it, the relay joins no mesh |
@@ -102,15 +102,13 @@ over loopback.
 Relay PeerIds, hostnames and fallback IPs are owned by the app's network
 profile:
 [`src-tauri/resources/networks/preprod.json`](https://github.com/ifftu-dev/alexandria/blob/main/src-tauri/resources/networks/preprod.json).
-Two Fly.io apps run today: `fly.toml` (Singapore, `sin`) and `fly-eu.toml`
-(Frankfurt, `fra`).
 
 ## Documentation
 
 | Doc | Contents |
 |---|---|
 | [docs/self-hosting.md](docs/self-hosting.md) | Running your own relay: systemd, Compose, TLS, mesh, `doctor`, `probe`, Prometheus, proxied hosts |
-| [docs/operations.md](docs/operations.md) | Endpoints, metrics, alerting, limits, client addresses, deployment, rollback, staging rehearsal, adding a region |
+| [docs/operations.md](docs/operations.md) | Endpoints, metrics, alerting, limits, plain-host layout, container deployment, client addresses |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Local checks, CI and releases, commit messages |
 | [docs/audits/security-2026-08.md](docs/audits/security-2026-08.md) | Security audit (2026-08, remediated) |
 

@@ -1,18 +1,19 @@
 # Relay operations
 
 Status: live
-Updated: 2026-12-12
+Updated: 2026-12-16
 
 How to run, watch and deploy the relay. Listener and identity settings are
 in the [README](../README.md#configuration); limits are below. To run a
 relay of your own, start with [self-hosting.md](self-hosting.md); this page
-covers the plain-host layout as well as the Fly deployment.
+covers operational endpoints, limits, the plain-host layout and container
+deployment.
 
 ## HTTP endpoints
 
 The HTTP server listens on `--metrics-bind` and `--metrics-port` (default
-`0.0.0.0:9090`). On Fly it is also served over TLS on `443`; `9090` is kept
-for the platform healthcheck.
+`0.0.0.0:9090`). In production, bind it to `127.0.0.1` behind a local TLS
+reverse proxy on `443/tcp`.
 
 Operational endpoints need `Authorization: Bearer $RELAY_ADMIN_TOKEN`. They
 answer `404`, not `401`, when the token is missing, wrong or not configured,
@@ -80,7 +81,7 @@ Point an HTTP monitor (UptimeRobot, healthchecks.io) at
 | `circuit_denial_majority` | denials > accepts in the last minute, with > 20 total |
 | `reservations_denied_per_min_high` | > 10 reservation denials in the last minute |
 | `listener_errors_observed` | any listener error since start |
-| `proxy_header_refusal_majority` | with PROXY protocol on, refusals for a missing, malformed or late header are at least 10 and more than half of inbound TCP connections, in the last full minute or the one in progress. Usually the proxy stopped sending the header: see [rollback](#rollback) |
+| `proxy_header_refusal_majority` | with PROXY protocol on, refusals for a missing, malformed or late header are at least 10 and more than half of inbound TCP connections, in the last full minute or the one in progress. Usually the proxy stopped sending the header or the relay and proxy disagree on PROXY protocol v2; see [client addresses behind a proxy](#client-addresses-behind-a-proxy) |
 | `quic_pending_denied_sustained` | > 60 QUIC handshakes refused by the pending budget in the last full minute |
 
 ## Limits and hardening
@@ -278,12 +279,8 @@ a version 1 (text), malformed, UNIX-family or over-1 KiB header as
 the waiting cap as `proxy_header_overflow`. Outbound dials are unaffected.
 
 The relay trusts the first header on a connection, so turn `v2` on only
-when every connection comes through the proxy. On Fly the public addresses
-reach the machine only through Fly's proxy, which writes its header first;
-machines on the organisation's private network can reach the port directly
-and are trusted. The Fly relays run with `v2` (the `proxy_proto` handler in
-`fly.toml` and `fly-eu.toml`). Behind a proxy that cannot send the header,
-these limiters see the proxy instead:
+when every connection comes through the proxy. Behind a proxy that cannot
+send the header, these limiters see the proxy instead:
 
 - the relay's per-IP connection limiter (`--max-connections-per-ip`,
   `--max-new-connections-per-ip`);
@@ -296,9 +293,8 @@ Per-PeerId limits and the global caps are unaffected.
 lookup limiter keys on the socket address unless you set
 `--trusted-proxy-header` (`RELAY_TRUSTED_PROXY_HEADER`). Set it only when
 every request reaches the listener through a proxy that writes the
-client address into a header, overwriting anything the client sent. Given
-without a value it reads `Fly-Client-IP`, which Fly's `http` handler sets;
-behind nginx or Caddy, name the header the proxy sets (for example
+client address into a header, overwriting anything the client sent. Name
+the header the proxy sets (for example `X-Alexandria-Client-IP` or
 `X-Real-IP`). For an appending header such as `X-Forwarded-For`, the relay
 reads the last entry. A request without the header is charged to the socket
 address. Leave the flag unset on a listener that clients can reach directly:
@@ -306,19 +302,10 @@ any client could then write a new address into the header for every request
 and never hit the lookup limit. Behind a local reverse proxy, bind the
 listener to loopback with `--metrics-bind 127.0.0.1`.
 
-**QUIC on Fly does not work, so it is off there.** A 2026-11 experiment on
-a throwaway Fly app found that QUIC from an outside client reached the
-machine on two to four connections after each restart, then no packets
-arrived (a packet capture saw none) until the next restart. Fly machines
-dialing the app's anycast address got nothing, and both production relays
-failed every attempt. The drops happen inside Fly, before the machine,
-whichever address the server binds, and Fly's documentation says QUIC is
-not supported. The Fly relays therefore run with `RELAY_QUIC=false` and no
-UDP service: no UDP listener, no QUIC address in Identify or reservations.
-Re-test before turning it back on, for example with a `staging_quic` run of
-the [staging rehearsal](#staging-rehearsal). With QUIC on (the default
-elsewhere), handshakes have their own pending budget and smaller windows
-([limits](#limits-and-hardening)).
+**QUIC behind a proxy.** Where UDP does not reach the relay reliably, set
+`RELAY_QUIC=false` so the relay binds no UDP port and advertises no QUIC
+address. With QUIC on (the default on a plain host), handshakes have their
+own pending budget and smaller windows ([limits](#limits-and-hardening)).
 
 **The network profile says which transports each relay serves.** Each relay
 entry lists `transports` (`tcp`, optionally `quic`). The app, the monitoring
@@ -329,176 +316,39 @@ started with a profile that lists it logs a `TRANSPORT` warning, and
 Turning QUIC on or off on a relay therefore goes with a profile change in
 the app repository, shipped in a coordinated deployment.
 
-## Deployment (Fly.io)
+## Container image and deployment
 
 The `Dockerfile` builds a static musl binary with `rust:1.89-alpine` and runs
 it on `debian:bookworm-slim` as uid/gid `10001`, with `RELAY_DATA_DIR=/data`.
 The runtime stage refuses to build if `ca-certificates` is older than
 `20250419~deb12u2` (the eMudhra trust-store fix). Cargo uses the committed
-lockfile. Updating the repository does not update running machines: tag a
-release or run the workflow to redeploy.
+lockfile.
 
-Fly services (`fly.toml`, `fly-eu.toml`):
+Release images are published to `ghcr.io/ifftu-dev/alexandria-relay` on
+every `v*` tag (see [CONTRIBUTING.md](../CONTRIBUTING.md#ci-and-releases)).
+Pin deployments by version tag or digest, and verify upgrades from outside
+with `alexandria-relay probe`.
 
-| Port | Protocol | Use |
-|---|---|---|
-| `4001` | TCP, PROXY v2 | libp2p (relay, Kademlia, Identify, username receipts) |
-| `443` | TCP, TLS | HTTP endpoints |
-| `9090` | TCP | HTTP endpoints; Fly healthcheck on `/health` |
+### One instance per data directory
 
-First launch of a region:
+The receipt store is a single-writer SQLite database (`username_registry.db`
+in WAL mode), so run one relay instance per host data directory. Redundancy
+comes from running relays across multiple hosts or regions. A restart drops
+that relay's reservations; clients reconnect, usually within about 30 s.
 
-```bash
-fly launch --no-deploy
-fly secrets set RELAY_SEED="<64-char hex seed>" RELAY_ADMIN_TOKEN="<token>"
-fly volumes create relay_data --region <region> --size 1
-fly deploy --env RELAY_PROTOCOL_NAMESPACE=/alexandria/<network_id>
-fly status && fly logs
-```
+### Adding a relay
 
-Also set `RELAY_PUBLIC_HOST` to the app's hostname, and keep a dedicated
-IPv4 (`fly ips allocate-v4`): raw TCP over IPv4 needs one on Fly, and the
-network profile's fallback addresses point at it. `fly-eu.toml` mounts
-`relay_data` at `/data`. `fly.toml` (Singapore) has no mount: the app started
-in `bom`, which refused volume creation, and Fly has since retired `bom`. Its
-receipt history resets on restart. Issued receipts stay valid, because they
-are signed.
-
-Routine deploys run from CI on `v*` tags or a manual run with
-`target: production` (see
-[CONTRIBUTING.md](../CONTRIBUTING.md#ci-and-releases)). CI reads
-`protocol_namespace` from the app's network profile and passes it as
-`RELAY_PROTOCOL_NAMESPACE`, deploys Frankfurt, probes it from the runner
-with `probe --network-profile` (checking PeerId, listed transports and exact
-`{ns}/id/1.0` Identify), and only on a pass deploys and probes Singapore.
-A profile claiming a transport or namespace the relay does not serve fails
-the deploy.
-
-### Rollback
-
-The Fly config and the image must agree about the PROXY header. An image
-without PROXY support behind the `proxy_proto` handler refuses every TCP
-connection, and so does an image with `v2` on behind a config without the
-handler. CI deploys config and image together, and a rollback must too:
-never roll back the image alone (`fly deploy --image` with the current
-config, or `fly releases rollback`). Production rolls back to the previous
-release's image and that release's config, one region at a time, Frankfurt
-first:
-
-```bash
-git show <previous-tag>:<config> > rollback.toml
-fly deploy --config rollback.toml \
-  --image ghcr.io/ifftu-dev/alexandria-relay@sha256:<previous-digest> \
-  --env RELAY_PROTOCOL_NAMESPACE=/alexandria/<network_id>
-alexandria-relay probe --host <app>.fly.dev --network-profile <profile.json>
-rm rollback.toml
-```
-
-`<config>` is `fly-eu.toml` or `fly.toml`, and `<previous-digest>` the
-digest on the `Image:` line of the previous release's notes (or from
-`docker buildx imagetools inspect` of its version tag). You can also pass
-`--peer-id <PeerId> --protocol-namespace /alexandria/<network_id>` to
-`probe` instead of `--network-profile`. If the probe
-fails, stop before the next region. Unlike CI, which copies the image into
-the app's Fly registry, this deploy has Fly pull it from GHCR directly, so
-it needs the GHCR package to stay public (it is today). If it is ever made
-private, copy the image first, as `fly-deploy.yml` does.
-
-Staging rolls back by redeploying the matching release candidate's image
-with the current `fly-staging.toml`: rerun the workflow with `target:
-staging` and the same `image` input.
-
-### Staging rehearsal
-
-Rerun this, on the release candidate (`vX.Y.Z-rc.N`) and before the release
-tag, for any release that changes transports or Fly config. The staging
-relay (`fly-staging.toml`, app `alexandria-relay-staging`) matches
-production's TCP service and `[env]`, keeps a UDP service so QUIC can be
-switched on for one check, and stays out of the mesh: no network profile,
-no announce, its own identity, and its own `RELAY_PROTOCOL_NAMESPACE`
-(`/alexandria/staging`, passed by the workflow so staging wire protocols
-stay isolated from production).
-
-Set it up:
-
-```bash
-fly apps create alexandria-relay-staging
-fly ips allocate-v4 -a alexandria-relay-staging   # dedicated; raw TCP needs it
-fly ips allocate-v6 -a alexandria-relay-staging
-alexandria-relay --generate-key                   # fresh seed; note the PeerId
-fly secrets set -a alexandria-relay-staging --stage RELAY_SEED="<seed>" \
-  RELAY_ADMIN_TOKEN="<token>" RELAY_PUBLIC_HOST=alexandria-relay-staging.fly.dev
-gh variable set STAGING_RELAY_PEER_ID --body "<PeerId>"
-```
-
-The repository's `FLY_API_TOKEN` must be allowed to deploy the new app (a
-token scoped to the production apps is not). Then **Run workflow** on the
-release candidate's tag with `target: staging` and `image` set to the
-image that candidate published, by digest: the `Image:` line of its release
-notes (for 0.4.0, the `v0.4.0-rc.2` image). Nothing is built or released:
-the job fails before touching Fly if `STAGING_RELAY_PEER_ID` is unset,
-copies that image into the app's Fly registry, deploys it with the tag's
-`fly-staging.toml` and `RELAY_PROTOCOL_NAMESPACE=/alexandria/staging`, and
-runs the pinned TCP probe. Probes by hand use the same image or the
-candidate's binary: `probe --host alexandria-relay-staging.fly.dev --peer-id <PeerId> --protocol-namespace /alexandria/staging`. Each item passes
-before the release tag:
-
-1. The workflow's staging deploy and TCP probe pass.
-2. `/peers` (admin token), read while a client on a known machine is
-   connected, shows that machine's address bucket, not a Fly address.
-3. With `fly secrets set RELAY_MAX_CONNECTIONS_PER_IP=1` on the staging app
-   and a dev app build connected over IPv4 only (its extra relay given as
-   the staging IPv4 address), a probe from the same machine over IPv4
-   fails and raises `ip_rate_limited`, while a probe from a second address
-   passes: the same machine over IPv6 (another bucket) or the CI runner.
-   Rerunning the job restarts the relay and drops the held connection, so
-   probe from the second address while the client is still connected.
-   Unset it afterwards.
-4. Old image, new config: a run with `image` set to an image without PROXY
-   support (the previous release, `ghcr.io/ifftu-dev/alexandria-relay:<previous-version>`)
-   makes the probe fail.
-5. New image, old config: the release candidate deployed with a local copy
-   of `fly-staging.toml` without the `proxy_proto` handler makes the probe
-   fail and raises `proxy_header_missing` and `proxy_header_refusal_majority`.
-6. Rollback: redeploying the release candidate's image with the current
-   staging config (rerun with the same `image` input, see
-   [rollback](#rollback)) makes the probe pass again.
-7. A dev app build with the staging relay added through its extra-relays
-   setting gets a reservation, and the app's view of its own public address
-   is the machine's real address.
-8. A probe to the staging IPv6 address (`--host <IPv6 address>`) passes
-   from a machine with IPv6 (CI runners have none; Docker needs IPv6
-   networking, or use the binary).
-9. A run with `staging_quic` ticked records in the job summary how many of
-   five QUIC probes from the runner passed. Record the result either way; a
-   reliable pass reopens QUIC on Fly in a new spec.
-10. Teardown: `fly apps destroy alexandria-relay-staging` (releases its
-    addresses) and `gh variable delete STAGING_RELAY_PEER_ID`.
-
-Record the results in the release's spec or pull request.
-
-### One machine per region
-
-The receipt store is a single-writer SQLite database, and each volume mounts
-on one machine. Run exactly one machine per region; CI enforces this with
-`flyctl scale count 1`. Redundancy comes from running more regions. A restart
-drops that relay's reservations; clients reconnect, usually within about 30 s.
-
-### Adding a region
-
-1. `cargo run -- --generate-key` and keep the seed and PeerId.
-2. Copy `fly-eu.toml` with a new `app` and `primary_region`, then
-   `fly apps create <app>` and set its secrets as above.
-3. `fly ips allocate-v4 -a <app>` (dedicated),
-   `fly deploy -c <config> --env RELAY_PROTOCOL_NAMESPACE=/alexandria/<network_id>`,
-   then `fly ips list -a <app>` for the IPv4.
-4. Add the relay (PeerId, DNS name, port, fallback IP, registry origin) to
-   `relays`, and its PeerId to `receipt_issuer_keys`, in the app's
+1. Generate a keypair (`alexandria-relay --generate-key`) and keep the seed
+   and PeerId.
+2. Deploy the relay on a host with `4001/tcp`, `4001/udp` (QUIC) and a local
+   TLS reverse proxy in front of `9090/tcp` (see
+   [self-hosting.md](self-hosting.md)), then verify it with `doctor` and
+   `probe`.
+3. Add the relay (PeerId, DNS name, port, fallback IP, transports, registry
+   origin) to `relays`, and its PeerId to `receipt_issuer_keys`, in the
+   app's
    [`preprod.json`](https://github.com/ifftu-dev/alexandria/blob/main/src-tauri/resources/networks/preprod.json).
-5. Add its metrics URL to the observer's `RELAY_METRICS_URL`.
-6. Add a job to `.github/workflows/ci.yml` that calls `fly-deploy.yml`
-   with the new config and `needs` the previous region's job, so it joins
-   the deploy-and-probe chain.
+4. Add its metrics URL to the observer's `RELAY_METRICS_URL`.
 
 Each relay keeps its own Kademlia routing table. Peers connected to different
 relays find each other through DHT propagation.
